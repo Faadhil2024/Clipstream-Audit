@@ -25,6 +25,7 @@ DEVICES_PER_USER = {1: 70, 2: 25, 3: 5}  # weights: most users have one phone
 LINK_SOURCES = ["login", "sso"]  # "merge" links are added later by make_merge_links
 OS = {"ios": ("iOS", ["17.4", "18.0", "18.2"]), "android": ("Android", ["12", "13", "14"])}
 MERGES = {"pairs": 60, "chains": 10, "two_cycles": 4, "three_cycles": 2}  # how many of each shape
+SHARED_DEVICES = 15  # pairs of unmerged accounts that log in on the same phone
 
 
 def make_users(rng):
@@ -137,6 +138,31 @@ def make_merge_links(links, merges):
             rows.append((device_id, new, max(merged_ts, linked_ts), "merge"))
     return rows
 
+def make_shared_device_links(rng, links, merges):
+    """Generate shared-device logins between accounts without explicit merges.
+    Only accounts outside every merge group are used, so each pair is a new two-account group.
+    Rule R2 says shared devices join accounts, so identity resolution must follow them."""
+    in_merge = {u for old, new, _ in merges for u in (old, new)}
+    first_link = {}  # user_id -> (device_id, linked_ts) of that user's first device
+    for device_id, uid, linked_ts, _source in links:
+        if uid not in in_merge:
+            first_link.setdefault(uid, (device_id, linked_ts))
+    ids = sorted(first_link)
+    if len(ids) < SHARED_DEVICES * 2:
+        raise ValueError("Not enough accounts for shared-device pairs")
+    rng.shuffle(ids)
+
+    rows = []
+    for _ in range(SHARED_DEVICES):
+        owner, borrower = ids.pop(), ids.pop()
+        device_id, owner_ts = first_link[owner]
+        borrower_ts = first_link[borrower][1]
+        # Both accounts must exist before the shared login occurs. Each first login is after its
+        # own account's signup, so starting from the later one is enough.
+        start = max(owner_ts, borrower_ts)  # fixed-width text timestamps, so max() compares correctly
+        when = datetime.strptime(start, FMT) + timedelta(minutes=rng.randint(1, 2880))
+        rows.append((device_id, borrower, when.strftime(FMT), "login"))
+    return rows
 
 def main():
     rng = random.Random(SEED)
