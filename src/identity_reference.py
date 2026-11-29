@@ -16,7 +16,7 @@ import csv
 import sqlite3
 
 DB = "data/clipstream.db"
-OUT = "data/identity_answer_key.csv"
+OUT = "data/identity_reference.csv"
 
 
 def final_accounts(con):
