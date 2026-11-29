@@ -174,6 +174,7 @@ def main():
     devices, links = make_devices(rng, users)
     merges = make_merges(rng, users)
     links += make_merge_links(links, merges)
+    links += make_shared_device_links(rng, links, merges)
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
