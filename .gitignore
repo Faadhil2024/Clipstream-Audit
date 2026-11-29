@@ -15,3 +15,6 @@ data/*
 
 # Generated outputs
 outputs/
+
+# Tool history folder, not part of the project
+.brud/
