@@ -22,7 +22,7 @@ DB = pathlib.Path("data/clipstream.db")
 FMT = "%Y-%m-%d %H:%M:%S"
 END = START + timedelta(days=DAYS)
 DEVICES_PER_USER = {1: 70, 2: 25, 3: 5}  # weights: most users have one phone
-LINK_SOURCES = ["login", "sso"]  # "merge" links arrive with account_merges in the next step
+LINK_SOURCES = ["login", "sso"]  # "merge" links are added later by make_merge_links
 OS = {"ios": ("iOS", ["17.4", "18.0", "18.2"]), "android": ("Android", ["12", "13", "14"])}
 MERGES = {"pairs": 60, "chains": 10, "two_cycles": 4, "three_cycles": 2}  # how many of each shape
 
@@ -77,6 +77,7 @@ def make_devices(rng, users):
             links.append((device_id, uid, linked.strftime(FMT), rng.choice(LINK_SOURCES)))
     return devices, links
 
+
 def make_merges(rng, users):
     """Return account_merges rows as (old_user_id, new_user_id, merged_ts).
     Cycles are bad data on purpose: A1's recursive query has to terminate on them."""
@@ -84,7 +85,6 @@ def make_merges(rng, users):
     ids = list(signup)
     needed = (MERGES["pairs"] * 2 + MERGES["chains"] * 3
               + MERGES["two_cycles"] * 2 + MERGES["three_cycles"] * 3)
-    
     if needed > len(ids):
         raise ValueError("Not enough users to generate merge groups")
     rng.shuffle(ids)
@@ -92,7 +92,7 @@ def make_merges(rng, users):
     def take(k):
         """Pop k accounts; each account joins at most one group."""
         return [ids.pop() for _ in range(k)]
-    
+
     rows = []
 
     def merge(old, new, after=START):
@@ -120,6 +120,24 @@ def make_merges(rng, users):
     return rows
 
 
+def make_merge_links(links, merges):
+    """Link devices of the old account to the destination account.
+        Preserve historical links for retrospective identity resolution.
+        Only original login and SSO links are copied to avoid propagating
+        relationships repeatedly through chains and cycles.
+    """
+    devices_of = {}
+    for device_id, uid, linked_ts, _source in links:
+        devices_of.setdefault(uid, []).append((device_id, linked_ts))
+    rows = []
+    for old, new, merged_ts in merges:
+        for device_id, linked_ts in devices_of.get(old, []):
+            # Timestamps are fixed-width text, so max() compares them correctly.
+            # The merge link can never be earlier than the login that created the device link.
+            rows.append((device_id, new, max(merged_ts, linked_ts), "merge"))
+    return rows
+
+
 def main():
     rng = random.Random(SEED)
     DB.parent.mkdir(exist_ok=True)
@@ -129,6 +147,7 @@ def main():
     users = make_users(rng)
     devices, links = make_devices(rng, users)
     merges = make_merges(rng, users)
+    links += make_merge_links(links, merges)
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
@@ -151,6 +170,7 @@ def main():
     )
     con.commit()
     con.close()
+
 
 if __name__ == "__main__":
     main()
