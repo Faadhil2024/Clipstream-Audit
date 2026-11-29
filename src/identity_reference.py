@@ -1,16 +1,15 @@
 """identity_reference.py: independent Python reference implementation for validating A1's SQL identity map.
 
 Run from the project root:  python src/identity_reference.py
-Writes data/identity_reference.csv with the same columns A1 must output: any_id, id_type, final_user_id.
+Writes data/identity_reference.csv with the same columns A1 outputs: any_id, id_type, final_user_id.
 
-Policy (goes in ASSUMPTIONS.md): accounts joined by merges form one group. The final account is the one
-that was never merged away. If every account in the group was merged away (a cycle), it is the smallest
-user_id. Smallest id is our pick: it is deterministic and easy to explain, unlike "latest merge".
-
-
-Known limit: groups come from account_merges only. Two accounts that share a device without a merge
-are not joined. The assert in main() fails loudly if that happens; extend this file and pick a rule
-for which account survives at the same time.
+Policy (same as sql/a1_identity_resolution.sql, goes in ASSUMPTIONS.md):
+- Users and devices are nodes of one undirected graph. Edges come from account_merges,
+  device_links and devices.user_id (rule R2). An edge to an id that does not exist is ignored.
+- Each connected group resolves to its smallest user_id that was never merged away.
+  If every user in the group was merged away (a cycle), the smallest user_id wins.
+- A group with no user (a device with no link) resolves to NULL, written as an empty cell.
+Smallest id is our pick: it is deterministic and easy to explain, unlike "latest merge".
 """
 import csv
 import sqlite3
@@ -19,48 +18,54 @@ DB = "data/clipstream.db"
 OUT = "data/identity_reference.csv"
 
 
-def final_accounts(con):
-    """Return {user_id: final_user_id} for every user that appears in a merge."""
-    merges = con.execute("SELECT old_user_id, new_user_id FROM account_merges").fetchall()
-    parent = {}
+def resolve(con):
+    """Return {(id_type, id): final_user_id or None} for every user and device."""
+    nodes = [("user", u) for (u,) in con.execute("SELECT user_id FROM users")]
+    nodes += [("device", d) for (d,) in con.execute("SELECT device_id FROM devices")]
+    known = set(nodes)
+    parent = {n: n for n in nodes}
 
     def find(x):  # union-find root; this is what makes cycles harmless
-        parent.setdefault(x, x)
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
 
+    def link(a, b):
+        if a in known and b in known:
+            parent[find(a)] = find(b)
+
+    merges = con.execute("SELECT old_user_id, new_user_id FROM account_merges").fetchall()
     for old, new in merges:
-        parent[find(old)] = find(new)
+        link(("user", old), ("user", new))
+    for device_id, user_id in con.execute("SELECT device_id, user_id FROM device_links"):
+        link(("device", device_id), ("user", user_id))
+    for device_id, user_id in con.execute("SELECT device_id, user_id FROM devices WHERE user_id IS NOT NULL"):
+        link(("device", device_id), ("user", user_id))
 
-    groups = {}
-    for user in {u for pair in merges for u in pair}:
-        groups.setdefault(find(user), set()).add(user)
+    merged_away = {old for old, new in merges if ("user", old) in known and ("user", new) in known}
+    users_in = {}  # group root -> user ids in that group
+    for kind, i in nodes:
+        if kind == "user":
+            users_in.setdefault(find((kind, i)), []).append(i)
 
-    merged_away = {old for old, _ in merges}
     final = {}
-    for group in groups.values():
-        survivors = group - merged_away  # empty exactly when the group is a cycle
-        target = min(survivors or group)
-        final.update({user: target for user in group})
+    for node in nodes:
+        members = users_in.get(find(node))
+        if not members:
+            final[node] = None
+            continue
+        survivors = [u for u in members if u not in merged_away]  # No survivors when every account in the group has been merged away.
+        final[node] = min(survivors or members)
     return final
 
 
 def main():
     con = sqlite3.connect(DB)
-    final = final_accounts(con)
-    rows = [(uid, "user", final.get(uid, uid)) for (uid,) in con.execute("SELECT user_id FROM users")]
-
-    # A device can link to two users (login plus merge); both must land in the same group.
-    device_final = {}
-    for device_id, uid in con.execute("SELECT device_id, user_id FROM device_links"):
-        device_final.setdefault(device_id, set()).add(final.get(uid, uid))
-    assert all(len(v) == 1 for v in device_final.values()), "a device resolves to two final accounts"
+    final = resolve(con)
     con.close()
-    
-    rows += [(d, "device", next(iter(v))) for d, v in sorted(device_final.items())]
 
+    rows = [(i, kind, final_user) for (kind, i), final_user in final.items()]
     with open(OUT, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["any_id", "id_type", "final_user_id"])
@@ -68,9 +73,15 @@ def main():
 
     print("rows:", len(rows))
     print("users remapped:", sum(
-    1 for uid, id_type, final_uid in rows
-    if id_type == "user" and uid != final_uid))
-    print("merge groups:", len(set(final.values())))
+        1 for uid, id_type, final_uid in rows
+        if id_type == "user" and uid != final_uid
+    ))
+    # Count distinct final accounts that have other users mapped to them.
+    print("groups with 2+ users:", len({
+        final_uid for uid, id_type, final_uid in rows
+        if id_type == "user" and uid != final_uid
+    }))
+    print("devices with no account:", sum(1 for _, id_type, final_uid in rows if id_type == "device" and final_uid is None))
 
 
 if __name__ == "__main__":
