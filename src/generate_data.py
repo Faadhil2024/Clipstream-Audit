@@ -39,6 +39,11 @@ P_LIKE = 0.04        # per view
 P_SHARE = 0.008      # per view
 P_GIFT = 0.002       # per view
 P_BACKGROUND = 0.40  # share of sessions that end with app_background before app_close
+N_BOTS = 80
+BOT_ACTIVE_DAYS = 12   # days on which a bot runs a session
+BOT_VIEWS = 60         # views per bot session
+BOT_GAP_SECONDS = 2    # a bot starts each view exactly this long after the last
+BOT_WATCH_MS = 1500    # one fixed watch time, always below a video's duration
 
 
 def make_users(rng):
@@ -173,7 +178,7 @@ def make_creators_videos(rng, users):
             videos.append((video_id, creator_id, rng.randrange(8_000, 180_000), upload.strftime(FMT), None))
     return creators, videos
 
-def make_events(users, devices, links, videos):
+def make_events(users, devices, links, videos, skip=frozenset()):
     """Clean baseline events. Each session: app_open, 3-10 video_views, optional reactions,
     optional app_background, app_close. Late arrivals, bots, bad timestamps and duplicates
     are added in later steps.
@@ -190,6 +195,10 @@ def make_events(users, devices, links, videos):
 
     rows = []
     for uid, signup_ts, country, *_ in users:
+
+        if uid in skip:
+            continue  # bots get their own generator
+
         mine = own.get(uid, [])
         offset = timedelta(minutes=TZ_OFFSET_MIN[country])
         signup = datetime.strptime(signup_ts, FMT)
@@ -237,7 +246,76 @@ def make_events(users, devices, links, videos):
                     rows.append((device_id, uid if at >= linked_dt else None, session_id, kind, video_id,
                                  at, server, TZ_OFFSET_MIN[country], APP_VERSION, payload))
 
-    rows.sort(key=lambda r: r[6])  # event_id follows arrival order at the server
+    return rows
+
+def pick_bots(users, merges, creators, links):
+    """Choose N_BOTS ordinary accounts to act as bots: outside every merge group, not creators,
+    not connected to other accounts through shared devices, and signed up before the window
+    so they have time to generate activity."""
+    rng = random.Random(f"{SEED}-bots")
+    excluded = {u for old, new, _ in merges for u in (old, new)} | {c[1] for c in creators}
+    device_users = {}
+    for device_id, uid, _linked_ts, _source in links:
+        device_users.setdefault(device_id, set()).add(uid)
+    # Exclude shared-device accounts so bots remain independent final identities.
+    for members in device_users.values():
+        if len(members) > 1:
+            excluded.update(members)
+    # Established accounts only: their first device and some videos exist before the window starts.
+    cutoff = START - timedelta(days=1)
+    candidates = sorted(
+        u[0] for u in users
+        if u[0] not in excluded and datetime.strptime(u[1], FMT) < cutoff
+    )
+    if len(candidates) < N_BOTS:
+        raise ValueError("Not enough accounts for bots")
+    return set(rng.sample(candidates, N_BOTS))
+
+
+def make_bot_events(users, devices, links, videos, bot_ids):
+    """Bot sessions: machine-regular and heavy. Every view starts exactly BOT_GAP_SECONDS after the last,
+    with one fixed watch time, always autoplay, no reactions, and start times at any hour of the day.
+    Humans never behave like this, so rule R4 can be proved from behaviour, not from a label."""
+    rng = random.Random(f"{SEED}-bot-events")
+    first_seen = {d[0]: datetime.strptime(d[2], FMT) for d in devices}
+    own = {}  # same rule as make_events: original login/sso links only
+    for device_id, uid, linked_ts, source in links:
+        if source != "merge" and uid in bot_ids:
+            own.setdefault(uid, []).append((device_id, datetime.strptime(linked_ts, FMT), first_seen[device_id]))
+    by_upload = sorted(videos, key=lambda v: v[3])
+    upload_times = [v[3] for v in by_upload]
+
+    rows = []
+    for uid, signup_ts, country, *_ in users:
+        if uid not in bot_ids:
+            continue
+        offset = timedelta(minutes=TZ_OFFSET_MIN[country])
+        signup = datetime.strptime(signup_ts, FMT)
+        for day in rng.sample(range(DAYS), BOT_ACTIVE_DAYS):
+            start = START + timedelta(days=day, hours=rng.randrange(24), minutes=rng.randrange(60),
+                                      seconds=rng.randrange(60)) - offset  # UTC, any local hour
+            usable = [m for m in own.get(uid, []) if m[2] <= start]
+            n_videos = bisect_right(upload_times, start.strftime(FMT))
+            if start < signup or not usable or n_videos == 0:
+                continue
+            device_id, linked_dt, _ = usable[0]  # a bot always uses its first device
+            session_id = f"s{rng.getrandbits(48):012x}"
+            steps = [("app_open", start, None, None)]
+            for i in range(1, BOT_VIEWS + 1):
+                video = by_upload[rng.randrange(n_videos)]
+                payload = json.dumps({"watch_ms": BOT_WATCH_MS, "position_ms": 0, "autoplay": True})
+                steps.append(("video_view", start + timedelta(seconds=i * BOT_GAP_SECONDS), video[0], payload))
+            steps.append(("app_close", start + timedelta(seconds=(BOT_VIEWS + 1) * BOT_GAP_SECONDS), None, None))
+            for kind, at, video_id, payload in steps:
+                server = at + timedelta(seconds=rng.randint(0, 5))
+                rows.append((device_id, uid if at >= linked_dt else None, session_id, kind, video_id,
+                             at, server, TZ_OFFSET_MIN[country], APP_VERSION, payload))
+    return rows
+
+
+def finalize_events(rows):
+    """Number events in the order they reach the server, and turn timestamps into text."""
+    rows = sorted(rows, key=lambda r: r[6])  # stable, so ties keep their generation order
     return [(i, d, u, s, k, v, c.strftime(FMT), sv.strftime(FMT), tz, ver, p)
             for i, (d, u, s, k, v, c, sv, tz, ver, p) in enumerate(rows, start=1)]
 
@@ -283,7 +361,14 @@ def main():
     links += make_merge_links(links, merges)
     links += make_shared_device_links(rng, links, merges)
     creators, videos = make_creators_videos(rng, users)
-    events = make_events(users, devices, original_links, videos)
+    bot_ids = pick_bots(users, merges, creators, links)
+    events = finalize_events(
+        make_events(users, devices, original_links, videos, skip=bot_ids)
+        + make_bot_events(users, devices, original_links, videos, bot_ids)
+    )
+    # Ground truth for checking the bot rule later. The rule itself must never read this file.
+    pathlib.Path("data/planted_issues.json").write_text(json.dumps({"bot_user_ids": sorted(bot_ids)}), encoding="utf-8")
+
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
