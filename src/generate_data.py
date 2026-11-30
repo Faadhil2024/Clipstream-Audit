@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 
 # Reproducible dataset configuration
 SEED = 42
-N_USERS = 2000                 # retune once events exist, so total events is about 1.1M
+N_USERS = 8000                 # tuned so the clean baseline is about 850k events; noise and extra event types bring it to about 1.1M
 START = datetime(2026, 3, 1)   # My choice, not from the assignment (goes in ASSUMPTIONS.md)
 DAYS = 28
 COUNTRIES = {"MY": 0.30, "ID": 0.25, "BR": 0.20, "UK": 0.15, "US": 0.10}  # My choice too
@@ -306,4 +306,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()python src/run_sql.py sql/a1_identity_resolution.sql
