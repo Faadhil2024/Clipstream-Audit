@@ -26,6 +26,9 @@ LINK_SOURCES = ["login", "sso"]  # "merge" links are added later by make_merge_l
 OS = {"ios": ("iOS", ["17.4", "18.0", "18.2"]), "android": ("Android", ["12", "13", "14"])}
 MERGES = {"pairs": 60, "chains": 10, "two_cycles": 4, "three_cycles": 2}  # how many of each shape
 SHARED_DEVICES = 15  # pairs of unmerged accounts that log in on the same phone
+N_CREATORS = 100
+VIDEOS_PER_CREATOR = (5, 25)  # min and max, inclusive
+TIER_RATES = {"bronze": 0.80, "silver": 1.20, "gold": 2.00}  # payout_rate_usd_per_1k_min, our choice
 
 
 def make_users(rng):
@@ -72,7 +75,7 @@ def make_devices(rng, users):
             # A delayed login means events before it have no user_id (rule R2).
             # Links may land after the window closes; ASSUMPTIONS.md must say so.
             linked = seen + timedelta(minutes=rng.randint(1, 2880))
-            # devices.user_id is a partial snapshot on purpose: the full truth is in device_links.
+            # devices.user_id is a partial ownership snapshot on purpose; identity resolution combines all sources.
             owner = uid if rng.random() < 0.70 else None
             devices.append((device_id, owner, seen.strftime(FMT), os_name, rng.choice(versions)))
             links.append((device_id, uid, linked.strftime(FMT), rng.choice(LINK_SOURCES)))
@@ -138,6 +141,28 @@ def make_merge_links(links, merges):
             rows.append((device_id, new, max(merged_ts, linked_ts), "merge"))
     return rows
 
+def make_creators_videos(rng, users):
+    """Clean baseline: creators are ordinary users, videos are uploaded after the creator's signup
+    and never deleted. Deleted videos and bad rates are added in later steps."""
+    signup = {uid: datetime.strptime(ts, FMT) for uid, ts, *_ in users}
+    # A creator needs room to upload before the window closes.
+    eligible = sorted(uid for uid in signup if signup[uid] <= END - timedelta(days=2))
+
+    if len(eligible) < N_CREATORS:
+        raise ValueError("Not enough eligible users to generate creators")
+    
+    creators, videos = [], []
+    video_id = 0
+    for creator_id, uid in enumerate(rng.sample(eligible, N_CREATORS), start=1):
+        tier = rng.choices(list(TIER_RATES), weights=[60, 30, 10])[0]
+        creators.append((creator_id, uid, tier, TIER_RATES[tier]))
+        room = int((END - timedelta(days=1) - signup[uid]).total_seconds())
+        for _ in range(rng.randint(*VIDEOS_PER_CREATOR)):
+            video_id += 1
+            upload = signup[uid] + timedelta(seconds=rng.randrange(room))
+            videos.append((video_id, creator_id, rng.randrange(8_000, 180_000), upload.strftime(FMT), None))
+    return creators, videos
+
 def make_shared_device_links(rng, links, merges):
     """Generate shared-device logins between accounts without explicit merges.
     Only accounts outside every merge group are used, so each pair is a new two-account group.
@@ -175,6 +200,7 @@ def main():
     merges = make_merges(rng, users)
     links += make_merge_links(links, merges)
     links += make_shared_device_links(rng, links, merges)
+    creators, videos = make_creators_videos(rng, users)
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
@@ -194,6 +220,16 @@ def main():
         """INSERT INTO account_merges (old_user_id, new_user_id, merged_ts)
            VALUES (?, ?, ?)""",
         merges,
+    )
+    con.executemany(
+        """INSERT INTO creators (creator_id, user_id, tier, payout_rate_usd_per_1k_min)
+           VALUES (?, ?, ?, ?)""",
+        creators,
+    )
+    con.executemany(
+        """INSERT INTO videos (video_id, creator_id, duration_ms, upload_ts, deleted_ts)
+           VALUES (?, ?, ?, ?, ?)""",
+        videos,
     )
     con.commit()
     con.close()
