@@ -53,6 +53,38 @@ P_ANDROID_CLIENT_TREATMENT = 0.75
 # Treatment watch-time effect decreases as the novelty wears off.
 TREATMENT_MULTIPLIERS = (1.18, 1.09, 1.03)
 
+CURRENCIES = {
+    "MY": "MYR",
+    "ID": "IDR",
+    "BR": "BRL",
+    "UK": "GBP",
+    "US": "USD"
+}
+
+# Synthetic exchange rates: USD received per unit of local currency.
+BASE_FX_RATES = {
+    "MYR": 0.23,
+    "IDR": 0.000063,
+    "BRL": 0.18,
+    "GBP": 1.28,
+    "USD": 1.00
+}
+
+PURCHASE_AMOUNTS = {
+    "MYR": [5, 10, 20, 50, 100],
+    "IDR": [15000, 30000, 50000, 100000, 200000],
+    "BRL": [5, 10, 25, 50, 100],
+    "GBP": [1, 3, 5, 10, 20],
+    "USD": [1, 3, 5, 10, 25]
+}
+
+P_PURCHASER = 0.18
+PURCHASES_PER_USER = (1, 4)
+P_PAYMENT_FAILED = 0.05
+P_REFUND = 0.06
+P_CHARGEBACK = 0.02
+FX_DAILY_VARIATION = 0.015
+
 
 def make_users(rng):
     """One clean row per user. Messy timestamps and orphans get added in later steps."""
@@ -482,6 +514,147 @@ def make_shared_device_links(rng, links, merges):
     return rows
 
 
+def make_fx_rates():
+    """Generate daily USD exchange rates for all supported currencies.
+    Small daily variations make using the correct purchase date important."""
+    rng = random.Random(f"{SEED}-fx")
+    rows = []
+
+    for day in range(DAYS):
+        date = (START + timedelta(days=day)).strftime("%Y-%m-%d")
+
+        for currency, base_rate in BASE_FX_RATES.items():
+            if currency == "USD":
+                rate = 1.0
+            else:
+                rate = base_rate * (
+                    1 + rng.uniform(
+                        -FX_DAILY_VARIATION,
+                        FX_DAILY_VARIATION
+                    )
+                )
+
+            rows.append((date, currency, round(rate, 8)))
+
+    return rows
+
+def make_purchases(users, bot_ids):
+    """Generate successful and failed purchases, refunds and chargebacks.
+
+    Purchase timestamps are stored in UTC, but generated inside the user's
+    local observation window. Refunds and chargebacks reference the original
+    successful order and use positive amounts; analytics subtracts them.
+
+    Bots do not make purchases in the baseline dataset.
+    """
+    rng = random.Random(f"{SEED}-purchases")
+    rows = []
+    order_id = 0
+
+    for uid, signup_ts, country, *_ in users:
+        if uid in bot_ids:
+            continue
+
+        if rng.random() >= P_PURCHASER:
+            continue
+
+        currency = CURRENCIES[country]
+        offset = timedelta(minutes=TZ_OFFSET_MIN[country])
+
+        signup_local = datetime.strptime(signup_ts, FMT) + offset
+        earliest = max(START, signup_local)
+
+        available_seconds = int((END - earliest).total_seconds())
+
+        if available_seconds <= 0:
+            continue
+
+        for _ in range(rng.randint(*PURCHASES_PER_USER)):
+            order_id += 1
+
+            local_time = earliest + timedelta(
+                seconds=rng.randrange(available_seconds)
+            )
+
+            created = local_time - offset
+            amount = rng.choice(PURCHASE_AMOUNTS[currency])
+
+            status = (
+                "failed"
+                if rng.random() < P_PAYMENT_FAILED
+                else "paid"
+            )
+
+            original_order = order_id
+
+            rows.append((
+                original_order,
+                uid,
+                amount,
+                currency,
+                status,
+                None,
+                created,
+                APP_VERSION
+            ))
+
+            # Failed payments cannot generate refunds or chargebacks.
+            if status != "paid":
+                continue
+
+            reversal_probability = rng.random()
+
+            if reversal_probability < P_REFUND:
+                reversal_status = "refund"
+            elif reversal_probability < P_REFUND + P_CHARGEBACK:
+                reversal_status = "chargeback"
+            else:
+                continue
+
+            reversal_local = local_time + timedelta(
+                days=rng.randint(1, 5),
+                hours=rng.randint(0, 12)
+            )
+
+            # Only include reversals observed inside the dataset window.
+            if reversal_local >= END:
+                continue
+
+            reversal_created = reversal_local - offset
+            order_id += 1
+
+            # Reversals have their own order id but reference the original order.
+            rows.append((
+                order_id,
+                uid,
+                amount,
+                currency,
+                reversal_status,
+                original_order,
+                reversal_created,
+                APP_VERSION
+            ))
+
+    rows.sort(key=lambda r: r[6])
+
+    return [
+        (
+            row_id,
+            order,
+            uid,
+            amount,
+            currency,
+            status,
+            ref_order,
+            created.strftime(FMT),
+            version
+        )
+        for row_id, (
+            order, uid, amount, currency, status,
+            ref_order, created, version
+        ) in enumerate(rows, start=1)
+    ]
+
 def main():
     rng = random.Random(SEED)
     DB.parent.mkdir(exist_ok=True)
@@ -502,6 +675,8 @@ def main():
     creators, videos = make_creators_videos(rng, users)
     bot_ids = pick_bots(users, merges, creators, links)
     experiments = make_experiments(users, merges, links)
+    fx_rates = make_fx_rates()
+    purchases = make_purchases(users, bot_ids)
 
     events = finalize_events(
         make_events(
@@ -567,6 +742,20 @@ def main():
            (user_id, experiment, variant, assigned_ts, assignment_source)
            VALUES (?, ?, ?, ?, ?)""",
         experiments,
+    )
+
+    con.executemany(
+        """INSERT INTO fx_rates (date, currency, usd_rate)
+           VALUES (?, ?, ?)""",
+        fx_rates,
+    )
+
+    con.executemany(
+        """INSERT INTO purchases
+           (row_id, order_id, user_id, amount, currency,
+            status, ref_order_id, created_ts, app_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        purchases,
     )
 
     con.commit()
