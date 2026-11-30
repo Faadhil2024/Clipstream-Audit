@@ -449,7 +449,12 @@ The normalized client timestamp is adjusted using tz_offset_min
 before extracting the calendar date.
 
 ```sql
-DATE(client_ts, PRINTF('%+d minutes', tz_offset_min))
+SELECT
+    client_ts,
+    tz_offset_min,
+    DATE(client_ts, PRINTF('%+d minutes', tz_offset_min)) AS local_day
+FROM events
+LIMIT 10;
 ```
 
 Evidence:
@@ -817,7 +822,15 @@ Nearest rank gives a reproducible empirical P90 in SQLite.
 A view contributes at most three times the video's duration.
 
 ```sql
-MIN(watch_ms, 3 * duration_ms)
+SELECT
+    e.watch_ms,
+    v.duration_ms,
+    MIN(e.watch_ms, 3 * v.duration_ms) AS capped_watch_ms
+FROM prepared_events e
+JOIN videos v ON e.video_id = v.video_id
+WHERE e.event_type = 'video_view'
+  AND e.watch_ms > 3 * v.duration_ms
+LIMIT 10;
 ```
 
 Evidence:
