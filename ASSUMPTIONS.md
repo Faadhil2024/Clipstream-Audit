@@ -6,7 +6,7 @@ Evidence queries are plain SQL run against `data/clipstream.db` with Python's `s
 `src/run_sql.py` runs and times a SQL file, but it does not print query results.
 
 Numbers quoted below are based on the current generator configuration
-(N_USERS = 2000, SEED = 42) and will be rechecked whenever the generator changes.
+(N_USERS = 8000, SEED = 42) and will be rechecked whenever the generator changes.
 
 ## Dataset (our choices, not from the assignment)
 
@@ -28,7 +28,7 @@ Evidence: this returns 15, the devices shared by accounts that were never merged
 Rejected: using account_merges only. R2 says devices and logins connect accounts too.
 
 **I-02. Node ids are prefixed (`u:101`, `d:101`) because a user id and a device id can be the same number.**
-Evidence: `select count(*) from users u join devices d on d.device_id = u.user_id` is 2,000, so every user id is also a device id and the two id spaces overlap.
+Evidence: `select count(*) from users u join devices d on d.device_id = u.user_id` is 8,000, so every user id is also a device id and the two id spaces overlap.
 Rejected: a plain number as the node. User 101 and device 101 would be treated as one node.
 
 **I-03. When every account in a group was merged away (a cycle), the smallest user_id is the final account.**
@@ -52,11 +52,11 @@ Rejected: the largest user_id or the most recent signup.
 Neither provides stronger evidence of account survival. The smallest surviving id gives a deterministic result independent of graph traversal order.
 
 **I-05. devices.user_id is a partial ownership snapshot. Identity resolution must combine all available relationship sources.**
-Evidence: `select round(100.0 * sum(user_id is null) / count(*), 1) from devices` is 31.1%.
-Rejected: treating devices.user_id as the complete ownership record. 31.1% of devices would look like they belong to nobody.
+Evidence: `select round(100.0 * sum(user_id is null) / count(*), 1) from devices` is 30.0%.
+Rejected: treating devices.user_id as the complete ownership record. 30.0% of devices would look like they belong to nobody.
 
 **I-06. Links that arrive after the window closes are kept: identity is resolved with everything known at analysis time.**
-Evidence: `select count(*) from device_links where linked_ts >= '2026-03-29'` is 57.
+Evidence: `select count(*) from device_links where linked_ts >= '2026-03-29'` is 179.
 So events logged before a login are attributed to the final account. devices.user_id is a snapshot, not login state at the moment of an event.
 Rejected: cutting links at the window end. Some anonymous events could remain unattributed despite later evidence linking them to an account.
 
