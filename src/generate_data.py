@@ -11,7 +11,7 @@ import json
 from bisect import bisect_right
 import random
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # Reproducible dataset configuration
 SEED = 42
@@ -91,6 +91,18 @@ EXCESSIVE_WATCH_MULTIPLIER = 8
 P_DUPLICATE_EVENTS = 0.05
 P_LATE_EVENTS = 0.02
 MAX_LATE_HOURS = 96
+
+N_TRAVELLERS = 30
+TRAVEL_START = START + timedelta(days=11)
+TRAVEL_END = START + timedelta(days=18)
+TRAVEL_OFFSET_MIN = -240
+
+# Model US users using Eastern Time, including the March DST transition.
+US_DST_START = datetime(2026, 3, 8, 7, 0, 0)
+
+# New video_view payload fields are introduced halfway through the window.
+SCHEMA_CHANGE = START + timedelta(days=14)
+LEGACY_VERSIONS = ("3.0.0", "3.1.0")
 
 # Finance's week 3 refers to the third week of the observation window.
 WEEK3_START = START + timedelta(days=14)
@@ -615,11 +627,153 @@ def inject_event_noise(rows, videos, original_links, bot_ids):
 
     return rows, videos, issues
 
+def apply_event_metadata(rows, users, original_links, experiments, purchases, bot_ids):
+    """Introduce travel, daylight saving, app versions and payload schema changes.
+
+    Metadata changes are deterministic for each event, so duplicate records
+    remain identical apart from their eventual event IDs.
+    """
+    rng = random.Random(f"{SEED}-event-metadata")
+
+    countries = {uid: country for uid, _, country, *_ in users}
+
+    device_owner = {
+        device_id: uid
+        for device_id, uid, _, _source in original_links
+    }
+
+    purchasers = {row[2] for row in purchases}
+    enrolled = {row[0] for row in experiments}
+
+    # Exclude purchasers so travel does not introduce unknown purchase timezones.
+    # Experiment enrollment also excludes ambiguous identity groups.
+    candidates = {
+        uid for uid in enrolled
+        if countries[uid] == "MY"
+        and uid not in bot_ids
+        and uid not in purchasers
+    }
+
+    active_candidates = {
+        device_owner[row[0]]
+        for row in rows
+        if row[0] in device_owner
+        and device_owner[row[0]] in candidates
+        and row[3] == "video_view"
+        and TRAVEL_START <= row[5] < TRAVEL_END
+    }
+
+    if len(active_candidates) < N_TRAVELLERS:
+        raise ValueError("Not enough eligible travellers")
+
+    travellers = set(
+        rng.sample(sorted(active_candidates), N_TRAVELLERS)
+    )
+
+    # Use session start for version assignment so the version remains
+    # consistent throughout each generated session.
+    session_starts = {
+        (row[0], row[2]): row[5]
+        for row in rows
+        if row[3] == "app_open"
+    }
+
+    travel_events = 0
+    dst_events = 0
+    legacy_views = 0
+    new_schema_views = 0
+
+    for i, row in enumerate(rows):
+        device_id, uid, session_id, kind, video_id, client, server, offset, version, payload = row
+
+        owner = device_owner.get(device_id)
+        country = countries.get(owner)
+
+        # Daylight saving changes the local offset, not the UTC event time.
+        if country is not None:
+            new_offset = country_offset_at(country, client)
+
+            if new_offset != offset:
+                dst_events += 1
+
+            offset = new_offset
+
+        # Travellers keep their original account country but use the
+        # timezone offset of their temporary location.
+        if owner in travellers and TRAVEL_START <= client < TRAVEL_END:
+            offset = TRAVEL_OFFSET_MIN
+            travel_events += 1
+
+        session_start = session_starts.get(
+            (device_id, session_id), client
+        )
+
+        version = app_version_at(device_id, session_start)
+
+        # Older clients report only watch_ms. Newer clients include
+        # position_ms and autoplay as additional payload fields.
+        if kind == "video_view" and payload is not None:
+            if version in LEGACY_VERSIONS:
+                data = json.loads(payload)
+                payload = json.dumps({"watch_ms": data["watch_ms"]})
+                legacy_views += 1
+            else:
+                new_schema_views += 1
+
+        rows[i] = (
+            device_id, uid, session_id, kind, video_id,
+            client, server, offset, version, payload
+        )
+
+    issues = {
+        "traveller_user_ids": sorted(travellers),
+        "travel_events": travel_events,
+        "dst_events": dst_events,
+        "legacy_payload_views": legacy_views,
+        "new_schema_payload_views": new_schema_views
+    }
+
+    return rows, issues
+
+def format_client_timestamp(at, offset, device_id):
+    """Simulate three client timestamp formats without changing the event instant."""
+    format_group = device_id % 10
+
+    # Legacy clients store UTC timestamps without timezone information.
+    if format_group < 6:
+        return at.strftime(FMT)
+
+    # Some clients report ISO 8601 timestamps with an explicit UTC marker.
+    if format_group < 8:
+        return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Other clients report local timestamps with an explicit UTC offset.
+    utc_time = at.replace(tzinfo=timezone.utc)
+    local_zone = timezone(timedelta(minutes=offset))
+
+    return utc_time.astimezone(local_zone).isoformat(timespec="seconds")
+
 def finalize_events(rows):
     """Number events in the order they reach the server, and turn timestamps into text."""
     rows = sorted(rows, key=lambda r: r[6])  # stable, so ties keep their generation order
-    return [(i, d, u, s, k, v, c.strftime(FMT), sv.strftime(FMT), tz, ver, p)
-            for i, (d, u, s, k, v, c, sv, tz, ver, p) in enumerate(rows, start=1)]
+
+    return [
+        (
+            i,
+            d,
+            u,
+            s,
+            k,
+            v,
+            format_client_timestamp(c, tz, d),
+            sv.strftime(FMT),
+            tz,
+            ver,
+            p
+        )
+        for i, (d, u, s, k, v, c, sv, tz, ver, p)
+        in enumerate(rows, start=1)
+    ]
 
 
 def make_shared_device_links(rng, links, merges):
@@ -679,6 +833,31 @@ def make_fx_rates():
 
     return rows
 
+def country_offset_at(country, utc_time):
+    """Return the simulated country offset at a given UTC timestamp."""
+    if country == "US" and utc_time >= US_DST_START:
+        return -240
+
+    return TZ_OFFSET_MIN[country]
+
+
+def local_to_utc(local_time, country):
+    """Convert local purchase time to UTC using the simulated country timezone."""
+    offset = TZ_OFFSET_MIN[country]
+
+    if country == "US" and local_time >= datetime(2026, 3, 8, 3):
+        offset = -240
+
+    return local_time - timedelta(minutes=offset)
+
+
+def app_version_at(device_id, at):
+    """Older versions remain active during a gradual rollout of the new schema."""
+    if at >= SCHEMA_CHANGE and device_id % 5 != 0:
+        return APP_VERSION
+
+    return LEGACY_VERSIONS[device_id % len(LEGACY_VERSIONS)]
+
 def make_purchases(users, bot_ids):
     """Generate successful and failed purchases, refunds and chargebacks.
 
@@ -700,9 +879,12 @@ def make_purchases(users, bot_ids):
             continue
 
         currency = CURRENCIES[country]
-        offset = timedelta(minutes=TZ_OFFSET_MIN[country])
 
-        signup_local = datetime.strptime(signup_ts, FMT) + offset
+        signup = datetime.strptime(signup_ts, FMT)
+        signup_local = signup + timedelta(
+            minutes=country_offset_at(country, signup)
+        )
+
         earliest = max(START, signup_local)
 
         available_seconds = int((END - earliest).total_seconds())
@@ -717,7 +899,7 @@ def make_purchases(users, bot_ids):
                 seconds=rng.randrange(available_seconds)
             )
 
-            created = local_time - offset
+            created = local_to_utc(local_time, country)
             amount = rng.choice(PURCHASE_AMOUNTS[currency])
 
             status = (
@@ -761,7 +943,7 @@ def make_purchases(users, bot_ids):
             if reversal_local >= END:
                 continue
 
-            reversal_created = reversal_local - offset
+            reversal_created = local_to_utc(reversal_local, country)
             order_id += 1
 
             # Reversals have their own order id but reference the original order.
@@ -794,6 +976,17 @@ def make_purchases(users, bot_ids):
             order, uid, amount, currency, status,
             ref_order, created, version
         ) in enumerate(rows, start=1)
+    ]
+
+def make_schema_log():
+    """Record the introduction of the newer video_view payload schema."""
+    return [
+        (
+            SCHEMA_CHANGE.strftime(FMT),
+            "events",
+            "App version 3.2.0 adds position_ms and autoplay to video_view "
+            "payload_json. Older app versions continue reporting watch_ms only."
+        )
     ]
 
 def main():
@@ -833,7 +1026,15 @@ def main():
         event_rows, videos, original_links, bot_ids
     )
 
+    event_rows, metadata_issues = apply_event_metadata(
+        event_rows, users, original_links,
+        experiments, purchases, bot_ids
+    )
+
+    planted_issues.update(metadata_issues)
+
     events = finalize_events(event_rows)
+    schema_log = make_schema_log()
 
     # Ground truth for checking planted issues later. Audit rules must never read this file.
     planted_issues["bot_user_ids"] = sorted(bot_ids)
@@ -905,6 +1106,12 @@ def main():
             status, ref_order_id, created_ts, app_version)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         purchases,
+    )
+
+    con.executemany(
+        """INSERT INTO schema_log (changed_ts, table_name, note)
+           VALUES (?, ?, ?)""",
+        schema_log,
     )
 
     con.commit()
