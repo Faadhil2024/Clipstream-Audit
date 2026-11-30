@@ -7,7 +7,7 @@ This file holds DATASET settings only. Business rules (session timeout, local-da
 bot exclusion) belong in src/rules.py, so a rule change never needs a regenerate.
 """
 import pathlib
-import json 
+import json
 from bisect import bisect_right
 import random
 import sqlite3
@@ -44,6 +44,14 @@ BOT_ACTIVE_DAYS = 12   # days on which a bot runs a session
 BOT_VIEWS = 60         # views per bot session
 BOT_GAP_SECONDS = 2    # a bot starts each view exactly this long after the last
 BOT_WATCH_MS = 1500    # one fixed watch time, always below a video's duration
+EXPERIMENT_NAME = "feed_ranker_v2"
+PRE_PERIOD_DAYS = 7
+EXPERIMENT_START = START + timedelta(days=PRE_PERIOD_DAYS)
+P_CLIENT_ASSIGNMENT = 0.20
+P_ANDROID_CLIENT_TREATMENT = 0.75
+
+# Treatment watch-time effect decreases as the novelty wears off.
+TREATMENT_MULTIPLIERS = (1.18, 1.09, 1.03)
 
 
 def make_users(rng):
@@ -156,6 +164,7 @@ def make_merge_links(links, merges):
             rows.append((device_id, new, max(merged_ts, linked_ts), "merge"))
     return rows
 
+
 def make_creators_videos(rng, users):
     """Clean baseline: creators are ordinary users, videos are uploaded after the creator's signup
     and never deleted. Deleted videos and bad rates are added in later steps."""
@@ -165,7 +174,7 @@ def make_creators_videos(rng, users):
 
     if len(eligible) < N_CREATORS:
         raise ValueError("Not enough eligible users to generate creators")
-    
+
     creators, videos = [], []
     video_id = 0
     for creator_id, uid in enumerate(rng.sample(eligible, N_CREATORS), start=1):
@@ -178,12 +187,83 @@ def make_creators_videos(rng, users):
             videos.append((video_id, creator_id, rng.randrange(8_000, 180_000), upload.strftime(FMT), None))
     return creators, videos
 
-def make_events(users, devices, links, videos, skip=frozenset()):
+
+def make_experiments(users, merges, links):
+    """Assign existing accounts to control or treatment.
+
+    Most assignments are balanced. Android client assignments have
+    a treatment imbalance to simulate a faulty assignment mechanism.
+    Accounts with ambiguous identities are excluded from enrollment.
+    """
+    rng = random.Random(f"{SEED}-experiments")
+
+    excluded = {
+        u for old, new, _ in merges for u in (old, new)
+    }
+
+    device_users = {}
+
+    for device_id, uid, _, _source in links:
+        device_users.setdefault(device_id, set()).add(uid)
+
+    for members in device_users.values():
+        if len(members) > 1:
+            excluded.update(members)
+
+    rows = []
+
+    for uid, signup_ts, country, platform, _referred_by in users:
+        if uid in excluded:
+            continue
+
+        offset = timedelta(minutes=TZ_OFFSET_MIN[country])
+        assigned = EXPERIMENT_START - offset
+
+        # Only accounts that exist when the experiment begins are eligible.
+        if datetime.strptime(signup_ts, FMT) >= assigned:
+            continue
+
+        source = (
+            "client"
+            if rng.random() < P_CLIENT_ASSIGNMENT
+            else "server"
+        )
+
+        # Simulate an assignment bug affecting Android client enrollment.
+        p_treatment = 0.50
+
+        if source == "client" and platform == "android":
+            p_treatment = P_ANDROID_CLIENT_TREATMENT
+
+        variant = (
+            "treatment"
+            if rng.random() < p_treatment
+            else "control"
+        )
+
+        rows.append((
+            uid,
+            EXPERIMENT_NAME,
+            variant,
+            assigned.strftime(FMT),
+            source
+        ))
+
+    return rows
+
+
+def make_events(users, devices, links, videos, experiments, skip=frozenset()):
     """Clean baseline events. Each session: app_open, 3-10 video_views, optional reactions,
     optional app_background, app_close. Late arrivals, bots, bad timestamps and duplicates
     are added in later steps.
     Uses its own random stream so changing event code never changes the tables built before it."""
     rng = random.Random(f"{SEED}-events")
+
+    assignments = {
+        uid: (variant, datetime.strptime(assigned_ts, FMT))
+        for uid, _, variant, assigned_ts, _ in experiments
+    }
+
     first_seen = {d[0]: datetime.strptime(d[2], FMT) for d in devices}
     # A user's own devices come from login/sso links only; merge links belong to the old account.
     own = {}
@@ -202,51 +282,85 @@ def make_events(users, devices, links, videos, skip=frozenset()):
         mine = own.get(uid, [])
         offset = timedelta(minutes=TZ_OFFSET_MIN[country])
         signup = datetime.strptime(signup_ts, FMT)
+        variant, assigned_dt = assignments.get(uid, (None, None))
+
         p_active = rng.betavariate(2, 3)  # each user has their own daily activity rate, mean 0.4
+
         for day in range(DAYS):  # local calendar days (rule R1)
             if rng.random() > p_active:
                 continue
+
             n_sessions = rng.choices([1, 2, 3], weights=[60, 30, 10])[0]
+
             for hour in sorted(rng.sample(SESSION_HOURS, n_sessions)):
                 start = START + timedelta(days=day, hours=hour, minutes=rng.randrange(31)) - offset  # UTC
                 usable = [m for m in mine if m[2] <= start]  # devices already seen
                 n_videos = bisect_right(upload_times, start.strftime(FMT))
+
                 if start < signup or not usable or n_videos == 0:
                     continue
+
                 device_id, linked_dt, _ = rng.choice(usable)
                 session_id = f"s{rng.getrandbits(48):012x}"
                 steps = [("app_open", start, None, None)]
                 t = start
+
                 for _ in range(rng.randint(3, 10)):
                     t += timedelta(seconds=rng.randint(1, 3))
                     video = by_upload[rng.randrange(n_videos)]
                     full = rng.random() < P_COMPLETE
+
                     # Clean: a partial watch is strictly below the duration, so "full" means video_complete.
                     watch_ms = video[2] if full else rng.randint(1000, video[2] - 1)
+
+                    # Treatment increases watch time only after experiment assignment.
+                    if (
+                        not full
+                        and variant == "treatment"
+                        and assigned_dt is not None
+                        and start >= assigned_dt
+                    ):
+                        experiment_day = day - PRE_PERIOD_DAYS
+                        week = min(experiment_day // 7, 2)
+                        multiplier = TREATMENT_MULTIPLIERS[week]
+
+                        watch_ms = min(
+                            int(watch_ms * multiplier),
+                            video[2] - 1
+                        )
+
                     payload = json.dumps({"watch_ms": watch_ms,
                                           "position_ms": rng.randint(0, video[2] - watch_ms),
                                           "autoplay": rng.random() < 0.6})
+
                     steps.append(("video_view", t, video[0], payload))
                     t += timedelta(milliseconds=watch_ms)
+
                     if full:
                         steps.append(("video_complete", t, video[0], None))
+
                     # Reactions come after the view ends.
                     for kind, p in (("like", P_LIKE), ("share", P_SHARE), ("gift", P_GIFT)):
                         if rng.random() < p:
                             t += timedelta(seconds=1)
                             steps.append((kind, t, video[0], None))
+
                 if rng.random() < P_BACKGROUND:
                     t += timedelta(seconds=rng.randint(1, 3))
                     steps.append(("app_background", t, None, None))
                     t += timedelta(seconds=rng.randint(1, 3))
+
                 steps.append(("app_close", t, None, None))
+
                 for kind, at, video_id, payload in steps:
                     server = at + timedelta(seconds=rng.randint(0, 5))
+
                     # Events before the device's login have no user_id (rule R2).
                     rows.append((device_id, uid if at >= linked_dt else None, session_id, kind, video_id,
                                  at, server, TZ_OFFSET_MIN[country], APP_VERSION, payload))
 
     return rows
+
 
 def pick_bots(users, merges, creators, links):
     """Choose N_BOTS ordinary accounts to act as bots: outside every merge group, not creators,
@@ -254,21 +368,26 @@ def pick_bots(users, merges, creators, links):
     so they have time to generate activity."""
     rng = random.Random(f"{SEED}-bots")
     excluded = {u for old, new, _ in merges for u in (old, new)} | {c[1] for c in creators}
+
     device_users = {}
     for device_id, uid, _linked_ts, _source in links:
         device_users.setdefault(device_id, set()).add(uid)
+
     # Exclude shared-device accounts so bots remain independent final identities.
     for members in device_users.values():
         if len(members) > 1:
             excluded.update(members)
+
     # Established accounts only: their first device and some videos exist before the window starts.
     cutoff = START - timedelta(days=1)
     candidates = sorted(
         u[0] for u in users
         if u[0] not in excluded and datetime.strptime(u[1], FMT) < cutoff
     )
+
     if len(candidates) < N_BOTS:
         raise ValueError("Not enough accounts for bots")
+
     return set(rng.sample(candidates, N_BOTS))
 
 
@@ -279,9 +398,11 @@ def make_bot_events(users, devices, links, videos, bot_ids):
     rng = random.Random(f"{SEED}-bot-events")
     first_seen = {d[0]: datetime.strptime(d[2], FMT) for d in devices}
     own = {}  # same rule as make_events: original login/sso links only
+
     for device_id, uid, linked_ts, source in links:
         if source != "merge" and uid in bot_ids:
             own.setdefault(uid, []).append((device_id, datetime.strptime(linked_ts, FMT), first_seen[device_id]))
+
     by_upload = sorted(videos, key=lambda v: v[3])
     upload_times = [v[3] for v in by_upload]
 
@@ -289,27 +410,35 @@ def make_bot_events(users, devices, links, videos, bot_ids):
     for uid, signup_ts, country, *_ in users:
         if uid not in bot_ids:
             continue
+
         offset = timedelta(minutes=TZ_OFFSET_MIN[country])
         signup = datetime.strptime(signup_ts, FMT)
+
         for day in rng.sample(range(DAYS), BOT_ACTIVE_DAYS):
             start = START + timedelta(days=day, hours=rng.randrange(24), minutes=rng.randrange(60),
                                       seconds=rng.randrange(60)) - offset  # UTC, any local hour
             usable = [m for m in own.get(uid, []) if m[2] <= start]
             n_videos = bisect_right(upload_times, start.strftime(FMT))
+
             if start < signup or not usable or n_videos == 0:
                 continue
+
             device_id, linked_dt, _ = usable[0]  # a bot always uses its first device
             session_id = f"s{rng.getrandbits(48):012x}"
             steps = [("app_open", start, None, None)]
+
             for i in range(1, BOT_VIEWS + 1):
                 video = by_upload[rng.randrange(n_videos)]
                 payload = json.dumps({"watch_ms": BOT_WATCH_MS, "position_ms": 0, "autoplay": True})
                 steps.append(("video_view", start + timedelta(seconds=i * BOT_GAP_SECONDS), video[0], payload))
+
             steps.append(("app_close", start + timedelta(seconds=(BOT_VIEWS + 1) * BOT_GAP_SECONDS), None, None))
+
             for kind, at, video_id, payload in steps:
                 server = at + timedelta(seconds=rng.randint(0, 5))
                 rows.append((device_id, uid if at >= linked_dt else None, session_id, kind, video_id,
                              at, server, TZ_OFFSET_MIN[country], APP_VERSION, payload))
+
     return rows
 
 
@@ -319,18 +448,23 @@ def finalize_events(rows):
     return [(i, d, u, s, k, v, c.strftime(FMT), sv.strftime(FMT), tz, ver, p)
             for i, (d, u, s, k, v, c, sv, tz, ver, p) in enumerate(rows, start=1)]
 
+
 def make_shared_device_links(rng, links, merges):
     """Generate shared-device logins between accounts without explicit merges.
     Only accounts outside every merge group are used, so each pair is a new two-account group.
     Rule R2 says shared devices join accounts, so identity resolution must follow them."""
     in_merge = {u for old, new, _ in merges for u in (old, new)}
     first_link = {}  # user_id -> (device_id, linked_ts) of that user's first device
+
     for device_id, uid, linked_ts, _source in links:
         if uid not in in_merge:
             first_link.setdefault(uid, (device_id, linked_ts))
+
     ids = sorted(first_link)
+
     if len(ids) < SHARED_DEVICES * 2:
         raise ValueError("Not enough accounts for shared-device pairs")
+
     rng.shuffle(ids)
 
     rows = []
@@ -338,12 +472,15 @@ def make_shared_device_links(rng, links, merges):
         owner, borrower = ids.pop(), ids.pop()
         device_id, owner_ts = first_link[owner]
         borrower_ts = first_link[borrower][1]
+
         # Both accounts must exist before the shared login occurs. Each first login is after its
         # own account's signup, so starting from the later one is enough.
         start = max(owner_ts, borrower_ts)  # fixed-width text timestamps, so max() compares correctly
         when = datetime.strptime(start, FMT) + timedelta(minutes=rng.randint(1, 2880))
         rows.append((device_id, borrower, when.strftime(FMT), "login"))
+
     return rows
+
 
 def main():
     rng = random.Random(SEED)
@@ -351,6 +488,7 @@ def main():
     DB.unlink(missing_ok=True)  # Rebuild the generated database from scratch.
     con = sqlite3.connect(DB)
     con.executescript(pathlib.Path("src/schema.sql").read_text(encoding="utf-8"))
+
     users = make_users(rng)
     devices, links = make_devices(rng, users)
 
@@ -360,51 +498,77 @@ def main():
     merges = make_merges(rng, users)
     links += make_merge_links(links, merges)
     links += make_shared_device_links(rng, links, merges)
+
     creators, videos = make_creators_videos(rng, users)
     bot_ids = pick_bots(users, merges, creators, links)
+    experiments = make_experiments(users, merges, links)
+
     events = finalize_events(
-        make_events(users, devices, original_links, videos, skip=bot_ids)
-        + make_bot_events(users, devices, original_links, videos, bot_ids)
+        make_events(
+            users, devices, original_links, videos,
+            experiments, skip=bot_ids
+        )
+        + make_bot_events(
+            users, devices, original_links, videos, bot_ids
+        )
     )
+
     # Ground truth for checking the bot rule later. The rule itself must never read this file.
-    pathlib.Path("data/planted_issues.json").write_text(json.dumps({"bot_user_ids": sorted(bot_ids)}), encoding="utf-8")
+    pathlib.Path("data/planted_issues.json").write_text(
+        json.dumps({"bot_user_ids": sorted(bot_ids)}),
+        encoding="utf-8"
+    )
 
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
         users,
     )
+
     con.executemany(
         """INSERT INTO devices (device_id, user_id, first_seen_ts, os, os_version)
            VALUES (?, ?, ?, ?, ?)""",
         devices,
     )
+
     con.executemany(
         """INSERT INTO device_links (device_id, user_id, linked_ts, source)
            VALUES (?, ?, ?, ?)""",
         links,
     )
+
     con.executemany(
         """INSERT INTO account_merges (old_user_id, new_user_id, merged_ts)
            VALUES (?, ?, ?)""",
         merges,
     )
+
     con.executemany(
         """INSERT INTO creators (creator_id, user_id, tier, payout_rate_usd_per_1k_min)
            VALUES (?, ?, ?, ?)""",
         creators,
     )
+
     con.executemany(
         """INSERT INTO videos (video_id, creator_id, duration_ms, upload_ts, deleted_ts)
            VALUES (?, ?, ?, ?, ?)""",
         videos,
     )
+
     con.executemany(
         """INSERT INTO events (event_id, device_id, user_id, session_id, event_type, video_id,
                                client_ts, server_ts, tz_offset_min, app_version, payload_json)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         events,
     )
+
+    con.executemany(
+        """INSERT INTO experiments
+           (user_id, experiment, variant, assigned_ts, assignment_source)
+           VALUES (?, ?, ?, ?, ?)""",
+        experiments,
+    )
+
     con.commit()
     con.close()
 
