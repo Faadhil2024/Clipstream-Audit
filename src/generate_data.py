@@ -7,6 +7,8 @@ This file holds DATASET settings only. Business rules (session timeout, local-da
 bot exclusion) belong in src/rules.py, so a rule change never needs a regenerate.
 """
 import pathlib
+import json 
+from bisect import bisect_right
 import random
 import sqlite3
 from datetime import datetime, timedelta
@@ -29,6 +31,9 @@ SHARED_DEVICES = 15  # pairs of unmerged accounts that log in on the same phone
 N_CREATORS = 100
 VIDEOS_PER_CREATOR = (5, 25)  # min and max, inclusive
 TIER_RATES = {"bronze": 0.80, "silver": 1.20, "gold": 2.00}  # payout_rate_usd_per_1k_min, our choice
+TZ_OFFSET_MIN = {"MY": 480, "ID": 420, "BR": -180, "UK": 0, "US": -300}  # fixed for now; travel and DST noise comes later
+APP_VERSION = "3.2.0"
+SESSION_HOURS = [8, 11, 14, 17, 20]  # local start hours, 3 h apart so clean sessions never merge under R3
 
 
 def make_users(rng):
@@ -163,6 +168,60 @@ def make_creators_videos(rng, users):
             videos.append((video_id, creator_id, rng.randrange(8_000, 180_000), upload.strftime(FMT), None))
     return creators, videos
 
+def make_events(users, devices, links, videos):
+    """Clean baseline events. Each session: app_open, 3-10 video_views, app_close.
+    Late arrivals, bots, bad timestamps and duplicates are added in later steps.
+    Uses its own random stream so changing event code never changes the tables built before it."""
+    rng = random.Random(f"{SEED}-events")
+    first_seen = {d[0]: datetime.strptime(d[2], FMT) for d in devices}
+    # A user's own devices come from login/sso links only; merge links belong to the old account.
+    own = {}
+    for device_id, uid, linked_ts, source in links:
+        if source != "merge":
+            own.setdefault(uid, []).append((device_id, datetime.strptime(linked_ts, FMT), first_seen[device_id]))
+    by_upload = sorted(videos, key=lambda v: v[3])  # only videos uploaded before a session can be watched
+    upload_times = [v[3] for v in by_upload]
+
+    rows = []
+    for uid, signup_ts, country, *_ in users:
+        mine = own.get(uid, [])
+        offset = timedelta(minutes=TZ_OFFSET_MIN[country])
+        signup = datetime.strptime(signup_ts, FMT)
+        p_active = rng.betavariate(2, 3)  # each user has their own daily activity rate, mean 0.4
+        for day in range(DAYS):  # local calendar days (rule R1)
+            if rng.random() > p_active:
+                continue
+            n_sessions = rng.choices([1, 2, 3], weights=[60, 30, 10])[0]
+            for hour in sorted(rng.sample(SESSION_HOURS, n_sessions)):
+                start = START + timedelta(days=day, hours=hour, minutes=rng.randrange(31)) - offset  # UTC
+                usable = [m for m in mine if m[2] <= start]  # devices already seen
+                n_videos = bisect_right(upload_times, start.strftime(FMT))
+                if start < signup or not usable or n_videos == 0:
+                    continue
+                device_id, linked_dt, _ = rng.choice(usable)
+                session_id = f"s{rng.getrandbits(48):012x}"
+                steps = [("app_open", start, None, None)]
+                t = start
+                for _ in range(rng.randint(3, 10)):
+                    t += timedelta(seconds=rng.randint(1, 3))
+                    video = by_upload[rng.randrange(n_videos)]
+                    watch_ms = rng.randint(1000, video[2])  # clean: never above the video's duration
+                    payload = json.dumps({"watch_ms": watch_ms,
+                                          "position_ms": rng.randint(0, video[2] - watch_ms),
+                                          "autoplay": rng.random() < 0.6})
+                    steps.append(("video_view", t, video[0], payload))
+                    t += timedelta(milliseconds=watch_ms)
+                steps.append(("app_close", t, None, None))
+                for kind, at, video_id, payload in steps:
+                    server = at + timedelta(seconds=rng.randint(0, 5))
+                    # Events before the device's login have no user_id (rule R2).
+                    rows.append((device_id, uid if at >= linked_dt else None, session_id, kind, video_id,
+                                 at, server, TZ_OFFSET_MIN[country], APP_VERSION, payload))
+
+    rows.sort(key=lambda r: r[6])  # event_id follows arrival order at the server
+    return [(i, d, u, s, k, v, c.strftime(FMT), sv.strftime(FMT), tz, ver, p)
+            for i, (d, u, s, k, v, c, sv, tz, ver, p) in enumerate(rows, start=1)]
+
 def make_shared_device_links(rng, links, merges):
     """Generate shared-device logins between accounts without explicit merges.
     Only accounts outside every merge group are used, so each pair is a new two-account group.
@@ -197,10 +256,15 @@ def main():
     con.executescript(pathlib.Path("src/schema.sql").read_text(encoding="utf-8"))
     users = make_users(rng)
     devices, links = make_devices(rng, users)
+
+    # Preserve original device relationships for baseline activity generation.
+    original_links = links.copy()
+
     merges = make_merges(rng, users)
     links += make_merge_links(links, merges)
     links += make_shared_device_links(rng, links, merges)
     creators, videos = make_creators_videos(rng, users)
+    events = make_events(users, devices, original_links, videos)
     con.executemany(
         """INSERT INTO users (user_id, signup_ts, country, signup_platform, referred_by)
            VALUES (?, ?, ?, ?, ?)""",
@@ -230,6 +294,12 @@ def main():
         """INSERT INTO videos (video_id, creator_id, duration_ms, upload_ts, deleted_ts)
            VALUES (?, ?, ?, ?, ?)""",
         videos,
+    )
+    con.executemany(
+        """INSERT INTO events (event_id, device_id, user_id, session_id, event_type, video_id,
+                               client_ts, server_ts, tz_offset_min, app_version, payload_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        events,
     )
     con.commit()
     con.close()
