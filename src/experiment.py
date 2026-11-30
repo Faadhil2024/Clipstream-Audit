@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from scipy.stats import chisquare
 from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.power import TTestIndPower
 
 import numpy as np
 import pandas as pd
@@ -1183,6 +1184,222 @@ def run_b5(assignments, daily, label="All human assignments"):
     }
 
 
+def calculate_required_sample(assignments, metrics, label):
+    """Estimate sample size for detecting a 1% relative improvement."""
+
+    control = metrics.loc[
+        metrics["variant"] == "control",
+        "watch_per_active_day"
+    ]
+
+    control_mean = control.mean()
+    control_std = control.std(ddof=1)
+
+    if control_mean <= 0 or control_std <= 0:
+        raise ValueError("Invalid baseline for power calculation")
+
+    target_lift = 0.01
+    alpha = 0.05
+    target_power = 0.80
+
+    # Convert the business target of 1% relative improvement
+    # into an absolute difference in watch minutes.
+    target_difference = control_mean * target_lift
+
+    effect_size = target_difference / control_std
+
+    analysis = TTestIndPower()
+
+    required_per_group = int(np.ceil(
+        analysis.solve_power(
+            effect_size=effect_size,
+            alpha=alpha,
+            power=target_power,
+            ratio=1.0,
+            alternative="two-sided"
+        )
+    ))
+
+    activity_rate = len(metrics) / len(assignments)
+
+    # The metric is undefined for inactive users, so enrollment
+    # targets must account for users without measurable outcomes.
+    enrolled_per_group = int(np.ceil(
+        required_per_group / activity_rate
+    ))
+
+    current_control = int(
+        (metrics["variant"] == "control").sum()
+    )
+
+    current_treatment = int(
+        (metrics["variant"] == "treatment").sum()
+    )
+
+    current_power = analysis.power(
+        effect_size=effect_size,
+        nobs1=current_control,
+        alpha=alpha,
+        ratio=current_treatment / current_control,
+        alternative="two-sided"
+    )
+
+    return {
+        "population": label,
+        "control_mean": control_mean,
+        "control_std": control_std,
+        "target_difference": target_difference,
+        "effect_size": effect_size,
+        "current_power_pct": current_power * 100,
+        "activity_rate_pct": activity_rate * 100,
+        "required_active_per_group": required_per_group,
+        "required_active_total": required_per_group * 2,
+        "required_enrolled_per_group": enrolled_per_group,
+        "required_enrolled_total": enrolled_per_group * 2
+    }
+
+
+def run_b6(
+    assignments,
+    daily,
+    metrics,
+    b1_result,
+    srm_results,
+    novelty_results,
+    server_novelty_results
+):
+    """Recommend an experiment decision and plan a properly powered rerun."""
+
+    server_assignments = assignments[
+        assignments["assignment_source"] == "server"
+    ]
+
+    server_metrics = metrics[
+        metrics["assignment_source"] == "server"
+    ]
+
+    # Use the less problematic server-assigned population as
+    # the primary planning baseline, with all humans as a comparison.
+    all_users_power = calculate_required_sample(
+        assignments,
+        metrics,
+        "All human assignments"
+    )
+
+    server_power = calculate_required_sample(
+        server_assignments,
+        server_metrics,
+        "Server assignments"
+    )
+
+    last_start = (
+        pd.Timestamp(EXPERIMENT_END)
+        - pd.Timedelta(days=7)
+    )
+
+    late_server_metrics = user_level_metrics(
+        server_assignments,
+        daily,
+        last_start,
+        EXPERIMENT_END
+    )
+
+    late_server_power = calculate_required_sample(
+        server_assignments,
+        late_server_metrics,
+        "Server assignments - final 7 days"
+    )
+
+    power_results = pd.DataFrame([
+        all_users_power,
+        server_power,
+        late_server_power
+    ])
+
+    overall_srm = bool(
+        srm_results.loc[
+            srm_results["dimension"] == "overall",
+            "srm_detected"
+        ].iloc[0]
+    )
+
+    declining_lift = (
+        novelty_results["change_ci_high"] < 0
+    )
+
+    server_declining_lift = (
+        server_novelty_results["change_ci_high"] < 0
+    )
+
+    late_effect = (
+        server_novelty_results["period_results"].iloc[-1]
+    )
+
+    late_positive_effect = late_effect["ci_low"] > 0
+
+    # Statistical significance alone is insufficient when
+    # the assignment mechanism or sustained effect is unreliable.
+    if overall_srm:
+        recommendation = "RERUN"
+        reason = "Experiment assignment integrity is compromised"
+
+    elif declining_lift or server_declining_lift:
+        recommendation = "RERUN"
+        reason = "The observed improvement declines over time"
+
+    elif late_positive_effect and b1_result["relative_ci_low"] > 0:
+        recommendation = "SHIP"
+        reason = "Positive observed effect with no detected decline or SRM"
+
+    else:
+        recommendation = "DO NOT SHIP"
+        reason = "Insufficient evidence of sustained improvement"
+
+    print("\n=== B6: Recommendation and power analysis ===")
+
+    print("Recommendation:", recommendation)
+    print("Primary reason:", reason)
+
+    print("Overall SRM detected:", overall_srm)
+    print("Declining overall lift:", declining_lift)
+    print("Declining server-only lift:", server_declining_lift)
+    print("Significant positive late effect:", late_positive_effect)
+
+    print("\nPower calculation assumptions:")
+    print("Target relative improvement: 1%")
+    print("Statistical power: 80%")
+    print("Significance level: 5%")
+    print("Allocation ratio: 50/50")
+    print("Test: Two-sided independent user-level t-test")
+
+    for result in [
+        all_users_power,
+        server_power,
+        late_server_power
+    ]:
+        print(f"\n--- {result['population']} ---")
+
+        for key, value in result.items():
+            if key == "population":
+                continue
+
+            if isinstance(value, (int, np.integer)):
+                print(f"{key:<32} {value:,}")
+            else:
+                print(f"{key:<32} {value:.6f}")
+
+    print("\nRecommended rerun actions:")
+
+    print("1. Fix the Android client assignment mechanism.")
+    print("2. Use stable server-side user assignment.")
+    print("3. Verify the intended 50/50 allocation before analysis.")
+    print("4. Monitor SRM throughout the experiment.")
+    print("5. Predefine the sustained-effect evaluation window.")
+    print("6. Recruit enough users for the target statistical power.")
+    print("7. Monitor activity rates and product guardrail metrics.")
+
+    return recommendation, power_results
+
 def main():
     with sqlite3.connect(DB) as con:
         assignments, daily = load_experiment_data(con)
@@ -1226,6 +1443,16 @@ def main():
             server_assignments,
             daily,
             label="Server-only sensitivity check"
+        )
+
+        recommendation, power_results = run_b6(
+            assignments,
+            daily,
+            metrics,
+            b1_result,
+            srm_results,
+            novelty_results,
+            server_novelty_results
         )
 
 
