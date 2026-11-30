@@ -455,22 +455,294 @@ def run_b2(assignments, daily, metrics):
     return data, country_results
 
 
+def correction_step(
+    con,
+    resolve_identity=False,
+    local_dates=False,
+    exclude_bots=False,
+    cap_watch=False,
+    exclude_deleted=False,
+    equal_user_weight=False
+):
+    """Calculate the experiment lift under a selected set of corrections.
+
+    Every call starts from deduplicated prepared events. The original
+    growth-team query supplies the baseline before deduplication.
+    """
+    user_column = (
+        "e.final_user_id"
+        if resolve_identity
+        else "e.raw_user_id"
+    )
+
+    day_column = (
+        "e.local_day"
+        if local_dates
+        else "DATE(e.client_epoch, 'unixepoch')"
+    )
+
+    assignment_user = (
+        "i.final_user_id"
+        if resolve_identity
+        else "x.user_id"
+    )
+
+    identity_join = (
+        """
+        JOIN identity_map i
+            ON i.any_id = x.user_id
+            AND i.id_type = 'user'
+        """
+        if resolve_identity
+        else ""
+    )
+
+    bot_filter = (
+        """
+        AND NOT EXISTS (
+            SELECT 1
+            FROM bot_users b
+            WHERE b.final_user_id = e.final_user_id
+        )
+        """
+        if exclude_bots
+        else ""
+    )
+
+    watch_expression = (
+        "MIN(e.watch_ms, 3 * v.duration_ms)"
+        if cap_watch
+        else "e.watch_ms"
+    )
+
+    deletion_filter = (
+        """
+        AND (
+            v.deleted_ts IS NULL
+            OR UNIXEPOCH(v.deleted_ts) >= e.client_epoch
+        )
+        """
+        if exclude_deleted
+        else ""
+    )
+
+    video_condition = (
+        "AND v.video_id IS NOT NULL"
+        if cap_watch or exclude_deleted
+        else ""
+    )
+
+    sql = f"""
+    WITH enrolled AS (
+        SELECT
+            {assignment_user} AS experiment_user,
+            x.variant,
+            UNIXEPOCH(x.assigned_ts) AS assigned_epoch
+
+        FROM experiments x
+
+        {identity_join}
+
+        WHERE x.experiment = ?
+    )
+
+    SELECT
+        a.variant,
+        {user_column} AS experiment_user,
+        {day_column} AS active_day,
+
+        SUM(
+            CASE
+                WHEN e.event_type = 'video_view'
+                {video_condition}
+                {deletion_filter}
+                THEN {watch_expression}
+                ELSE 0
+            END
+        ) / 60000.0 AS watch_minutes
+
+    FROM prepared_events e
+
+    JOIN enrolled a
+        ON a.experiment_user = {user_column}
+
+    LEFT JOIN videos v
+        ON v.video_id = e.video_id
+
+    WHERE {day_column} >= ?
+      AND {day_column} < ?
+      AND e.client_epoch >= a.assigned_epoch
+
+      {bot_filter}
+
+    GROUP BY
+        a.variant,
+        {user_column},
+        {day_column}
+    """
+
+    daily = pd.read_sql_query(
+        sql,
+        con,
+        params=(
+            EXPERIMENT,
+            EXPERIMENT_START,
+            EXPERIMENT_END
+        )
+    )
+
+    # The original query weights users according to their number of
+    # active days. The final estimate gives each active user equal weight.
+    if equal_user_weight:
+        observations = (
+            daily.groupby(
+                ["variant", "experiment_user"],
+                as_index=False
+            )["watch_minutes"]
+            .mean()
+        )
+    else:
+        observations = daily
+
+    means = observations.groupby(
+        "variant"
+    )["watch_minutes"].mean()
+
+    control_mean = means["control"]
+    treatment_mean = means["treatment"]
+
+    return {
+        "control_mean": control_mean,
+        "treatment_mean": treatment_mean,
+        "lift_pct": (
+            100 * (treatment_mean - control_mean)
+            / control_mean
+        )
+    }
+
+
+def run_b3(con, b1_result):
+    """Reconstruct the growth baseline and apply corrections sequentially."""
+    baseline_sql = Path(
+        "growth_team_query.sql"
+    ).read_text(encoding="utf-8")
+
+    baseline = pd.read_sql_query(
+        baseline_sql,
+        con
+    ).iloc[0].to_dict()
+
+    results = [{
+        "step": "0. Synthetic growth baseline",
+        **baseline
+    }]
+
+    # Settings accumulate so each row introduces one additional
+    # correction while retaining all preceding corrections.
+    correction_flags = {}
+
+    stages = [
+        ("1. Remove duplicate events", None),
+        ("2. Resolve account identities", "resolve_identity"),
+        ("3. Use local calendar days", "local_dates"),
+        ("4. Exclude automated users", "exclude_bots"),
+        ("5. Cap excessive watch time", "cap_watch"),
+        ("6. Remove deleted video views", "exclude_deleted"),
+        ("7. Equal user weighting", "equal_user_weight")
+    ]
+
+    for label, flag in stages:
+        if flag is not None:
+            correction_flags[flag] = True
+
+        result = correction_step(
+            con,
+            **correction_flags
+        )
+
+        results.append({
+            "step": label,
+            **result
+        })
+
+    corrections = pd.DataFrame(results)
+
+    corrections["change_pp"] = (
+        corrections["lift_pct"].diff()
+    )
+
+    corrections["change_from_baseline_pp"] = (
+        corrections["lift_pct"]
+        - corrections["lift_pct"].iloc[0]
+    )
+
+    final_lift = corrections["lift_pct"].iloc[-1]
+
+    reconciled = np.isclose(
+        final_lift,
+        b1_result["relative_lift_pct"],
+        atol=0.000001,
+        rtol=0
+    )
+
+    print("\n=== B3: Growth query correction sequence ===")
+
+    print(
+        corrections.round(6).to_string(index=False)
+    )
+
+    print(
+        "\nAssignment's reported lift: 11.4%"
+    )
+
+    print(
+        f"Synthetic baseline lift: "
+        f"{baseline['lift_pct']:.6f}%"
+    )
+
+    print(
+        f"Final corrected lift: "
+        f"{final_lift:.6f}%"
+    )
+
+    print(
+        f"Total change: "
+        f"{final_lift - baseline['lift_pct']:.6f} pp"
+    )
+
+    print("Final lift matches B1:", reconciled)
+
+    if not reconciled:
+        raise ValueError(
+            "B3 final estimate does not reconcile with B1"
+        )
+
+    return corrections
+
 def main():
     with sqlite3.connect(DB) as con:
         assignments, daily = load_experiment_data(con)
 
-    print("Experiment assignments:", len(assignments))
-    print("User-day observations:", len(daily))
-    print("Missing watch metrics:",
-          daily["watch_minutes"].isna().sum())
+        print("Experiment assignments:", len(assignments))
+        print("User-day observations:", len(daily))
+        print("Missing watch metrics:",
+              daily["watch_minutes"].isna().sum())
 
-    metrics, b1_result = run_b1(assignments, daily)
+        metrics, b1_result = run_b1(
+            assignments,
+            daily
+        )
 
-    cuped_metrics, country_results = run_b2(
-        assignments,
-        daily,
-        metrics
-    )
+        cuped_metrics, country_results = run_b2(
+            assignments,
+            daily,
+            metrics
+        )
+
+        corrections = run_b3(
+            con,
+            b1_result
+        )
 
 
 if __name__ == "__main__":
