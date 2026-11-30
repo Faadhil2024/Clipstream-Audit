@@ -257,6 +257,203 @@ def run_b1(assignments, daily):
 
     return metrics, result
 
+def variance_of_difference(data, column):
+    """Estimate the sampling variance of the difference between group means."""
+    control = data.loc[
+        data["variant"] == "control", column
+    ]
+
+    treatment = data.loc[
+        data["variant"] == "treatment", column
+    ]
+
+    if len(control) < 2 or len(treatment) < 2:
+        return np.nan
+
+    return (
+        control.var(ddof=1) / len(control)
+        + treatment.var(ddof=1) / len(treatment)
+    )
+
+
+def run_b2(assignments, daily, metrics):
+    """Apply CUPED using pre-experiment behaviour.
+
+    Users without pre-period activity are retained using mean imputation
+    and a missing-history indicator instead of assuming zero watch time.
+    """
+    pre_metrics = user_level_metrics(
+        assignments,
+        daily,
+        PRE_START,
+        EXPERIMENT_START
+    )
+
+    pre_metrics = pre_metrics[
+        [
+            "final_user_id",
+            "watch_per_active_day",
+            "active_days"
+        ]
+    ].rename(columns={
+        "watch_per_active_day": "pre_watch",
+        "active_days": "pre_active_days"
+    })
+
+    data = metrics.merge(
+        pre_metrics,
+        on="final_user_id",
+        how="left",
+        validate="one_to_one"
+    )
+
+    data["missing_history"] = (
+        data["pre_watch"].isna().astype(int)
+    )
+
+    pre_mean = data["pre_watch"].mean()
+
+    if pd.isna(pre_mean):
+        raise ValueError("No pre-experiment behaviour available")
+
+    data["pre_watch"] = data["pre_watch"].fillna(pre_mean)
+
+    features = ["pre_watch", "missing_history"]
+
+    x = data[features].to_numpy(dtype=float)
+    y = data["watch_per_active_day"].to_numpy(dtype=float)
+
+    # Estimate the adjustment coefficients within treatment groups
+    # so the experiment effect itself does not determine the coefficients.
+    centered_x = (
+        data[features]
+        - data.groupby("variant")[features].transform("mean")
+    ).to_numpy(dtype=float)
+
+    centered_y = (
+        data["watch_per_active_day"]
+        - data.groupby("variant")[
+            "watch_per_active_day"
+        ].transform("mean")
+    ).to_numpy(dtype=float)
+
+    theta = np.linalg.lstsq(
+        centered_x,
+        centered_y,
+        rcond=None
+    )[0]
+
+    # Centering around the pooled covariate means preserves the
+    # overall scale of the original outcome.
+    data["cuped_watch"] = (
+        y - (x - x.mean(axis=0)) @ theta
+    )
+
+    raw_variance = variance_of_difference(
+        data,
+        "watch_per_active_day"
+    )
+
+    adjusted_variance = variance_of_difference(
+        data,
+        "cuped_watch"
+    )
+
+    variance_reduction = (
+        100 * (1 - adjusted_variance / raw_variance)
+        if raw_variance > 0 else np.nan
+    )
+
+    control = data.loc[
+        data["variant"] == "control",
+        "cuped_watch"
+    ]
+
+    treatment = data.loc[
+        data["variant"] == "treatment",
+        "cuped_watch"
+    ]
+
+    adjusted_effect = treatment.mean() - control.mean()
+
+    adjusted_lift = (
+        100 * adjusted_effect / control.mean()
+    )
+
+    print("\n=== B2: CUPED variance reduction ===")
+
+    print("Experimental users:", len(data))
+
+    print(
+        "Users with pre-period history:",
+        (data["missing_history"] == 0).sum()
+    )
+
+    print(
+        "Users without pre-period history:",
+        data["missing_history"].sum()
+    )
+
+    print(f"Watch-time coefficient: {theta[0]:.6f}")
+    print(f"Missing-history coefficient: {theta[1]:.6f}")
+
+    print(f"Raw variance: {raw_variance:.8f}")
+    print(f"Adjusted variance: {adjusted_variance:.8f}")
+
+    print(f"Variance reduction: {variance_reduction:.4f}%")
+
+    print(f"CUPED control mean: {control.mean():.6f}")
+    print(f"CUPED treatment mean: {treatment.mean():.6f}")
+
+    print(f"CUPED absolute effect: {adjusted_effect:.6f}")
+    print(f"CUPED relative lift: {adjusted_lift:.6f}%")
+
+    country_results = []
+
+    for country, group in data.groupby("country"):
+        raw_var = variance_of_difference(
+            group,
+            "watch_per_active_day"
+        )
+
+        adjusted_var = variance_of_difference(
+            group,
+            "cuped_watch"
+        )
+
+        reduction = (
+            100 * (1 - adjusted_var / raw_var)
+            if raw_var > 0 else np.nan
+        )
+
+        observed = group[group["missing_history"] == 0]
+
+        correlation = observed["pre_watch"].corr(
+            observed["watch_per_active_day"]
+        )
+
+        country_results.append({
+            "country": country,
+            "users": len(group),
+            "pre_history_pct": (
+                100 * (1 - group["missing_history"].mean())
+            ),
+            "pre_post_correlation": correlation,
+            "raw_variance": raw_var,
+            "adjusted_variance": adjusted_var,
+            "variance_reduction_pct": reduction
+        })
+
+    country_results = pd.DataFrame(country_results)
+
+    print("\nCUPED results by country:")
+
+    print(
+        country_results.round(6).to_string(index=False)
+    )
+
+    return data, country_results
+
 
 def main():
     with sqlite3.connect(DB) as con:
@@ -267,7 +464,13 @@ def main():
     print("Missing watch metrics:",
           daily["watch_minutes"].isna().sum())
 
-    run_b1(assignments, daily)
+    metrics, b1_result = run_b1(assignments, daily)
+
+    cuped_metrics, country_results = run_b2(
+        assignments,
+        daily,
+        metrics
+    )
 
 
 if __name__ == "__main__":
