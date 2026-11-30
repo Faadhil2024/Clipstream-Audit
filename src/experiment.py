@@ -6,6 +6,8 @@ Later stages add CUPED, correction analysis, SRM, novelty and power.
 
 import sqlite3
 from pathlib import Path
+from scipy.stats import chisquare
+from statsmodels.stats.multitest import multipletests
 
 import numpy as np
 import pandas as pd
@@ -719,6 +721,284 @@ def run_b3(con, b1_result):
 
     return corrections
 
+def load_srm_assignments(con):
+    """Load all experiment assignments, including inactive accounts.
+
+    Use the last observed device and app version before assignment.
+    Post-assignment versions may be influenced by treatment or activity,
+    so they should not be treated as enrollment-time attributes.
+    """
+    sql = """
+    WITH enrolled AS (
+        SELECT
+            x.user_id,
+            i.final_user_id,
+            x.variant,
+            x.assignment_source,
+            UNIXEPOCH(x.assigned_ts) AS assigned_epoch,
+            u.signup_platform,
+
+            CASE WHEN b.final_user_id IS NOT NULL
+                THEN 1 ELSE 0
+            END AS is_bot
+
+        FROM experiments x
+
+        JOIN users u
+            ON u.user_id = x.user_id
+
+        LEFT JOIN identity_map i
+            ON i.any_id = x.user_id
+            AND i.id_type = 'user'
+
+        LEFT JOIN bot_users b
+            ON b.final_user_id = i.final_user_id
+
+        WHERE x.experiment = ?
+    ),
+
+    prior_events AS (
+        SELECT
+            a.user_id,
+            e.device_id,
+            e.app_version,
+
+            ROW_NUMBER() OVER (
+                PARTITION BY a.user_id
+                ORDER BY e.client_epoch DESC,
+                         e.event_id DESC
+            ) AS event_rank
+
+        FROM enrolled a
+
+        JOIN prepared_events e
+            ON e.final_user_id = a.final_user_id
+
+        WHERE e.client_epoch < a.assigned_epoch
+    )
+
+    SELECT
+        a.*,
+
+        COALESCE(
+            p.app_version,
+            'unknown'
+        ) AS app_version,
+
+        COALESCE(
+            d.os,
+            CASE a.signup_platform
+                WHEN 'android' THEN 'Android'
+                WHEN 'ios' THEN 'iOS'
+                ELSE 'unknown'
+            END
+        ) AS os
+
+    FROM enrolled a
+
+    LEFT JOIN prior_events p
+        ON p.user_id = a.user_id
+        AND p.event_rank = 1
+
+    LEFT JOIN devices d
+        ON d.device_id = p.device_id
+    """
+
+    return pd.read_sql_query(
+        sql,
+        con,
+        params=(EXPERIMENT,)
+    )
+
+
+def srm_test(data, dimension, segment):
+    """Test observed assignment counts against an expected 50/50 split."""
+    control = int(
+        (data["variant"] == "control").sum()
+    )
+
+    treatment = int(
+        (data["variant"] == "treatment").sum()
+    )
+
+    total = control + treatment
+
+    if total == 0:
+        return None
+
+    expected = total / 2
+
+    # The chi-square approximation is unreliable for very small groups.
+    if expected < 5:
+        statistic = np.nan
+        p_value = np.nan
+    else:
+        statistic, p_value = chisquare(
+            [control, treatment],
+            f_exp=[expected, expected]
+        )
+
+    return {
+        "dimension": dimension,
+        "segment": str(segment),
+        "control": control,
+        "treatment": treatment,
+        "total": total,
+        "treatment_pct": 100 * treatment / total,
+        "chi_square": statistic,
+        "p_value": p_value
+    }
+
+
+def run_b4(con, metrics):
+    """Investigate assignment imbalance overall and across enrollment segments."""
+    data = load_srm_assignments(con)
+
+    if data["user_id"].duplicated().any():
+        raise ValueError("Duplicate experiment enrollment")
+
+    if not data["variant"].isin(["control", "treatment"]).all():
+        raise ValueError("Unknown experiment variant")
+
+    results = [
+        srm_test(data, "overall", "all assignments"),
+        srm_test(
+            data[data["is_bot"] == 0],
+            "sensitivity",
+            "human assignments"
+        )
+    ]
+
+    # Test each required dimension independently.
+    for dimension in [
+        "assignment_source",
+        "app_version",
+        "os"
+    ]:
+        for segment, group in data.groupby(dimension):
+            results.append(
+                srm_test(group, dimension, segment)
+            )
+
+    # Cross-segmentation helps isolate which assignment mechanism
+    # is responsible instead of blaming an entire operating system.
+    for (source, os), group in data.groupby(
+        ["assignment_source", "os"]
+    ):
+        results.append(
+            srm_test(
+                group,
+                "source_x_os",
+                f"{source} / {os}"
+            )
+        )
+
+    for (source, version, os), group in data.groupby(
+        ["assignment_source", "app_version", "os"]
+    ):
+        results.append(
+            srm_test(
+                group,
+                "source_x_version_x_os",
+                f"{source} / {version} / {os}"
+            )
+        )
+
+    results = pd.DataFrame(
+        [row for row in results if row is not None]
+    )
+
+    # Correct for multiple subgroup comparisons using Holm's method.
+    # The overall test is our primary, separately reported test.
+    results["adjusted_p_value"] = results["p_value"]
+
+    subgroup_mask = (
+        results["p_value"].notna()
+        & ~results["dimension"].isin(
+            ["overall", "sensitivity"]
+        )
+    )
+
+    if subgroup_mask.any():
+        _, adjusted, _, _ = multipletests(
+            results.loc[subgroup_mask, "p_value"],
+            alpha=0.05,
+            method="holm"
+        )
+
+        results.loc[
+            subgroup_mask,
+            "adjusted_p_value"
+        ] = adjusted
+
+    results["srm_detected"] = (
+        results["adjusted_p_value"] < 0.05
+    )
+
+    print("\n=== B4: Sample Ratio Mismatch ===")
+
+    print("Total assigned users:", len(data))
+    print("Bot assignments:", data["is_bot"].sum())
+
+    print(
+        "Unknown pre-assignment app versions:",
+        (data["app_version"] == "unknown").sum()
+    )
+
+    print(
+        results.to_string(
+            index=False,
+            formatters={
+                "treatment_pct": "{:.4f}".format,
+                "chi_square": "{:.4f}".format,
+                "p_value": "{:.6e}".format,
+                "adjusted_p_value": "{:.6e}".format
+            }
+        )
+    )
+
+    # Check whether restricting analysis to active users introduces
+    # additional imbalance after the original assignment process.
+    humans = data[data["is_bot"] == 0].copy()
+
+    humans["active"] = humans["final_user_id"].isin(
+        metrics["final_user_id"]
+    )
+
+    activity_summary = (
+        humans.groupby("variant")["active"]
+        .agg(["count", "sum", "mean"])
+        .rename(columns={
+            "count": "assigned_users",
+            "sum": "active_users",
+            "mean": "activity_rate"
+        })
+    )
+
+    activity_summary["activity_rate"] *= 100
+
+    print("\nAssignment versus observed activity:")
+
+    print(
+        activity_summary.round(4).to_string()
+    )
+
+    print("\nSegments with significant SRM:")
+
+    print(
+        results.loc[
+            results["srm_detected"],
+            [
+                "dimension",
+                "segment",
+                "treatment_pct",
+                "adjusted_p_value"
+            ]
+        ].to_string(index=False)
+    )
+
+    return results
+
 def main():
     with sqlite3.connect(DB) as con:
         assignments, daily = load_experiment_data(con)
@@ -743,6 +1023,12 @@ def main():
             con,
             b1_result
         )
+
+        srm_results = run_b4(
+            con,
+            metrics
+        )
+
 
 
 if __name__ == "__main__":
