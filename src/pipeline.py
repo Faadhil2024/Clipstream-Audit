@@ -637,7 +637,7 @@ def rebuild_day(con, local_day):
     """, (local_day,))
 
 
-def run_day(day, db_path=DB):
+def run_day(day, db_path=DB, *, ingest=ingest_events):
     """Process arrivals through the end of a UTC processing day.
 
     The arrival checkpoint is an exclusive UTC server-time boundary.
@@ -698,7 +698,7 @@ def run_day(day, db_path=DB):
                 "Processing date cannot move backwards"
             )
 
-        new_events = ingest_events(
+        new_events = ingest(
             con,
             previous_cutoff,
             cutoff
