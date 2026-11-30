@@ -85,6 +85,17 @@ P_REFUND = 0.06
 P_CHARGEBACK = 0.02
 FX_DAILY_VARIATION = 0.015
 
+N_DELETED_VIDEOS = 8
+P_EXCESSIVE_WATCH = 0.004
+EXCESSIVE_WATCH_MULTIPLIER = 8
+P_DUPLICATE_EVENTS = 0.05
+P_LATE_EVENTS = 0.02
+MAX_LATE_HOURS = 96
+
+# Finance's week 3 refers to the third week of the observation window.
+WEEK3_START = START + timedelta(days=14)
+WEEK3_END = START + timedelta(days=21)
+
 
 def make_users(rng):
     """One clean row per user. Messy timestamps and orphans get added in later steps."""
@@ -474,6 +485,136 @@ def make_bot_events(users, devices, links, videos, bot_ids):
     return rows
 
 
+def inject_event_noise(rows, videos, original_links, bot_ids):
+    """Introduce controlled data-quality problems into the baseline events.
+
+    Bot behaviour is kept unchanged so its detection can be validated separately.
+    Noise is applied before event IDs are assigned, allowing duplicate records
+    to receive different IDs while retaining their original event information.
+    """
+    rng = random.Random(f"{SEED}-event-noise")
+
+    bot_devices = {
+        device_id
+        for device_id, uid, _, _source in original_links
+        if uid in bot_ids
+    }
+
+    human_indices = [
+        i for i, row in enumerate(rows)
+        if row[0] not in bot_devices
+    ]
+
+    video_lookup = {v[0]: v for v in videos}
+
+    # Deleted videos remain in the catalogue, but views after deletion are invalid.
+    deletion_time = WEEK3_START + timedelta(hours=12)
+
+    deletion_candidates = {
+        rows[i][4]
+        for i in human_indices
+        if rows[i][3] == "video_view"
+        and rows[i][5] > deletion_time
+        and datetime.strptime(
+            video_lookup[rows[i][4]][3], FMT
+        ) < deletion_time
+    }
+
+    if len(deletion_candidates) < N_DELETED_VIDEOS:
+        raise ValueError("Not enough eligible videos for deletion")
+
+    deleted_ids = set(
+        rng.sample(sorted(deletion_candidates), N_DELETED_VIDEOS)
+    )
+
+    videos = [
+        (
+            video_id,
+            creator_id,
+            duration,
+            upload_ts,
+            deletion_time.strftime(FMT)
+            if video_id in deleted_ids else deleted_ts
+        )
+        for video_id, creator_id, duration, upload_ts, deleted_ts in videos
+    ]
+
+    # Concentrate excessive watch-time reports in week 3 to simulate
+    # the payout discrepancy reported by Finance.
+    excessive_candidates = []
+
+    for i in human_indices:
+        row = rows[i]
+
+        if row[3] != "video_view":
+            continue
+
+        local_time = row[5] + timedelta(minutes=row[7])
+
+        if not WEEK3_START <= local_time < WEEK3_END:
+            continue
+
+        # Keep excessive watch time separate from post-deletion views.
+        if row[4] in deleted_ids and row[5] >= deletion_time:
+            continue
+
+        excessive_candidates.append(i)
+
+    excessive_indices = rng.sample(
+        excessive_candidates,
+        int(len(excessive_candidates) * P_EXCESSIVE_WATCH)
+    )
+
+    for i in excessive_indices:
+        row = list(rows[i])
+        payload = json.loads(row[9])
+        duration = video_lookup[row[4]][2]
+
+        payload["watch_ms"] = (
+            duration * EXCESSIVE_WATCH_MULTIPLIER
+        )
+
+        row[9] = json.dumps(payload)
+        rows[i] = tuple(row)
+
+    # Late events retain their original client time but reach the server later.
+    # The delay is measured from client time and never exceeds 96 hours.
+    late_indices = rng.sample(
+        human_indices,
+        int(len(human_indices) * P_LATE_EVENTS)
+    )
+
+    for i in late_indices:
+        row = list(rows[i])
+
+        row[6] = row[5] + timedelta(
+            seconds=rng.randint(
+                3600,
+                MAX_LATE_HOURS * 3600
+            )
+        )
+
+        rows[i] = tuple(row)
+
+    # Duplicate records preserve all event fields. finalize_events assigns
+    # separate event IDs, so deduplication cannot rely on event_id alone.
+    duplicate_indices = rng.sample(
+        human_indices,
+        int(len(human_indices) * P_DUPLICATE_EVENTS)
+    )
+
+    rows.extend(rows[i] for i in duplicate_indices)
+
+    # Ground truth is used only to validate detection, never by audit queries.
+    issues = {
+        "deleted_video_ids": sorted(deleted_ids),
+        "excessive_watch_rows_planted": len(excessive_indices),
+        "late_event_rows_planted": len(late_indices),
+        "duplicate_event_rows_planted": len(duplicate_indices)
+    }
+
+    return rows, videos, issues
+
 def finalize_events(rows):
     """Number events in the order they reach the server, and turn timestamps into text."""
     rows = sorted(rows, key=lambda r: r[6])  # stable, so ties keep their generation order
@@ -678,7 +819,7 @@ def main():
     fx_rates = make_fx_rates()
     purchases = make_purchases(users, bot_ids)
 
-    events = finalize_events(
+    event_rows = (
         make_events(
             users, devices, original_links, videos,
             experiments, skip=bot_ids
@@ -688,9 +829,17 @@ def main():
         )
     )
 
-    # Ground truth for checking the bot rule later. The rule itself must never read this file.
+    event_rows, videos, planted_issues = inject_event_noise(
+        event_rows, videos, original_links, bot_ids
+    )
+
+    events = finalize_events(event_rows)
+
+    # Ground truth for checking planted issues later. Audit rules must never read this file.
+    planted_issues["bot_user_ids"] = sorted(bot_ids)
+
     pathlib.Path("data/planted_issues.json").write_text(
-        json.dumps({"bot_user_ids": sorted(bot_ids)}),
+        json.dumps(planted_issues, indent=2),
         encoding="utf-8"
     )
 
