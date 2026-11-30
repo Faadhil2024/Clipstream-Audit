@@ -34,6 +34,11 @@ TIER_RATES = {"bronze": 0.80, "silver": 1.20, "gold": 2.00}  # payout_rate_usd_p
 TZ_OFFSET_MIN = {"MY": 480, "ID": 420, "BR": -180, "UK": 0, "US": -300}  # fixed for now; travel and DST noise comes later
 APP_VERSION = "3.2.0"
 SESSION_HOURS = [8, 11, 14, 17, 20]  # local start hours, 3 h apart so clean sessions never merge under R3
+P_COMPLETE = 0.08    # share of views that are full watches (and so get a video_complete)
+P_LIKE = 0.04        # per view
+P_SHARE = 0.008      # per view
+P_GIFT = 0.002       # per view
+P_BACKGROUND = 0.40  # share of sessions that end with app_background before app_close
 
 
 def make_users(rng):
@@ -169,8 +174,9 @@ def make_creators_videos(rng, users):
     return creators, videos
 
 def make_events(users, devices, links, videos):
-    """Clean baseline events. Each session: app_open, 3-10 video_views, app_close.
-    Late arrivals, bots, bad timestamps and duplicates are added in later steps.
+    """Clean baseline events. Each session: app_open, 3-10 video_views, optional reactions,
+    optional app_background, app_close. Late arrivals, bots, bad timestamps and duplicates
+    are added in later steps.
     Uses its own random stream so changing event code never changes the tables built before it."""
     rng = random.Random(f"{SEED}-events")
     first_seen = {d[0]: datetime.strptime(d[2], FMT) for d in devices}
@@ -205,12 +211,25 @@ def make_events(users, devices, links, videos):
                 for _ in range(rng.randint(3, 10)):
                     t += timedelta(seconds=rng.randint(1, 3))
                     video = by_upload[rng.randrange(n_videos)]
-                    watch_ms = rng.randint(1000, video[2])  # clean: never above the video's duration
+                    full = rng.random() < P_COMPLETE
+                    # Clean: a partial watch is strictly below the duration, so "full" means video_complete.
+                    watch_ms = video[2] if full else rng.randint(1000, video[2] - 1)
                     payload = json.dumps({"watch_ms": watch_ms,
                                           "position_ms": rng.randint(0, video[2] - watch_ms),
                                           "autoplay": rng.random() < 0.6})
                     steps.append(("video_view", t, video[0], payload))
                     t += timedelta(milliseconds=watch_ms)
+                    if full:
+                        steps.append(("video_complete", t, video[0], None))
+                    # Reactions come after the view ends.
+                    for kind, p in (("like", P_LIKE), ("share", P_SHARE), ("gift", P_GIFT)):
+                        if rng.random() < p:
+                            t += timedelta(seconds=1)
+                            steps.append((kind, t, video[0], None))
+                if rng.random() < P_BACKGROUND:
+                    t += timedelta(seconds=rng.randint(1, 3))
+                    steps.append(("app_background", t, None, None))
+                    t += timedelta(seconds=rng.randint(1, 3))
                 steps.append(("app_close", t, None, None))
                 for kind, at, video_id, payload in steps:
                     server = at + timedelta(seconds=rng.randint(0, 5))
@@ -306,4 +325,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()python src/run_sql.py sql/a1_identity_resolution.sql
+    main()
