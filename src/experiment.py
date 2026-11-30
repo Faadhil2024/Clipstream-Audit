@@ -999,6 +999,190 @@ def run_b4(con, metrics):
 
     return results
 
+def run_b5(assignments, daily, label="All human assignments"):
+    """Compare early and late experiment effects using paired users."""
+
+    first_end = (
+        pd.Timestamp(EXPERIMENT_START)
+        + pd.Timedelta(days=7)
+    )
+
+    last_start = (
+        pd.Timestamp(EXPERIMENT_END)
+        - pd.Timedelta(days=7)
+    )
+
+    early = user_level_metrics(
+        assignments,
+        daily,
+        EXPERIMENT_START,
+        first_end
+    )
+
+    late = user_level_metrics(
+        assignments,
+        daily,
+        last_start,
+        EXPERIMENT_END
+    )
+
+    # Compare the same users in both periods so changes in the
+    # active user population do not drive the paired comparison.
+    paired = early[
+        ["final_user_id", "variant", "watch_per_active_day"]
+    ].merge(
+        late[
+            ["final_user_id", "variant", "watch_per_active_day"]
+        ],
+        on=["final_user_id", "variant"],
+        suffixes=("_early", "_late"),
+        validate="one_to_one"
+    )
+
+    columns = [
+        "watch_per_active_day_early",
+        "watch_per_active_day_late"
+    ]
+
+    control = paired.loc[
+        paired["variant"] == "control",
+        columns
+    ].to_numpy(dtype=float)
+
+    treatment = paired.loc[
+        paired["variant"] == "treatment",
+        columns
+    ].to_numpy(dtype=float)
+
+    if min(len(control), len(treatment)) < 2:
+        raise ValueError("Insufficient paired experimental users")
+
+    control_means = control.mean(axis=0)
+    treatment_means = treatment.mean(axis=0)
+
+    if np.any(control_means <= 0):
+        raise ValueError("Relative lift requires positive control means")
+
+    absolute_effects = treatment_means - control_means
+
+    relative_lifts = (
+        100 * absolute_effects / control_means
+    )
+
+    lift_change = relative_lifts[1] - relative_lifts[0]
+
+    rng = np.random.default_rng(SEED)
+
+    bootstrap = np.empty((BOOTSTRAP_SAMPLES, 3))
+
+    # Resample complete user records, keeping each user's early
+    # and late outcomes together to preserve their correlation.
+    for i in range(BOOTSTRAP_SAMPLES):
+        c_indices = rng.integers(
+            0, len(control), size=len(control)
+        )
+
+        t_indices = rng.integers(
+            0, len(treatment), size=len(treatment)
+        )
+
+        c_mean = control[c_indices].mean(axis=0)
+        t_mean = treatment[t_indices].mean(axis=0)
+
+        lifts = np.divide(
+            100 * (t_mean - c_mean),
+            c_mean,
+            out=np.full(2, np.nan),
+            where=c_mean > 0
+        )
+
+        bootstrap[i] = [
+            lifts[0],
+            lifts[1],
+            lifts[1] - lifts[0]
+        ]
+
+    intervals = np.nanpercentile(
+        bootstrap,
+        [2.5, 97.5],
+        axis=0
+    )
+
+    # Test whether the change in absolute watch minutes differs
+    # between variants, using one change score per user.
+    from scipy.stats import ttest_ind
+
+    control_change = control[:, 1] - control[:, 0]
+    treatment_change = treatment[:, 1] - treatment[:, 0]
+
+    change_test = ttest_ind(
+        treatment_change,
+        control_change,
+        equal_var=False
+    )
+
+    results = pd.DataFrame({
+        "period": ["First 7 days", "Last 7 days"],
+        "control_mean": control_means,
+        "treatment_mean": treatment_means,
+        "absolute_effect": absolute_effects,
+        "relative_lift_pct": relative_lifts,
+        "ci_low": intervals[0, :2],
+        "ci_high": intervals[1, :2]
+    })
+
+    print(f"\n=== B5: Novelty effect — {label} ===")
+
+    print("Assigned users:", len(assignments))
+    print("Early active users:", len(early))
+    print("Late active users:", len(late))
+    print("Users active in both periods:", len(paired))
+    print("Paired control users:", len(control))
+    print("Paired treatment users:", len(treatment))
+
+    print("\nPeriod comparison:")
+
+    print(
+        results.round(6).to_string(index=False)
+    )
+
+    print(f"\nChange in relative lift: {lift_change:.6f} pp")
+
+    print(
+        f"95% CI for lift change: "
+        f"[{intervals[0, 2]:.6f}, "
+        f"{intervals[1, 2]:.6f}] pp"
+    )
+
+    print(
+        f"Change in absolute effect: "
+        f"{absolute_effects[1] - absolute_effects[0]:.6f} min"
+    )
+
+    print(
+        f"Welch test p-value (absolute effect change): "
+        f"{change_test.pvalue:.6e}"
+    )
+
+    if intervals[1, 2] < 0:
+        conclusion = "Statistical evidence of declining relative lift"
+    elif intervals[0, 2] > 0:
+        conclusion = "Statistical evidence of increasing relative lift"
+    else:
+        conclusion = "No significant change in relative lift detected"
+
+    print("Conclusion:", conclusion)
+
+    return {
+        "period_results": results,
+        "paired_users": len(paired),
+        "lift_change_pp": lift_change,
+        "change_ci_low": intervals[0, 2],
+        "change_ci_high": intervals[1, 2],
+        "absolute_change_p_value": change_test.pvalue
+    }
+
+
 def main():
     with sqlite3.connect(DB) as con:
         assignments, daily = load_experiment_data(con)
@@ -1027,6 +1211,21 @@ def main():
         srm_results = run_b4(
             con,
             metrics
+        )
+
+        novelty_results = run_b5(
+            assignments,
+            daily
+        )
+
+        server_assignments = assignments[
+            assignments["assignment_source"] == "server"
+        ]
+
+        server_novelty_results = run_b5(
+            server_assignments,
+            daily,
+            label="Server-only sensitivity check"
         )
 
 
